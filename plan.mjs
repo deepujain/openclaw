@@ -1,0 +1,13 @@
+import { writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [base, head, output] = process.argv.slice(2);
+const repoModule = name => import(pathToFileURL(resolve('scripts', name)));
+const { listChangedPathsFromGit, detectChangedLanesForPaths } = await repoModule('changed-lanes.mts');
+const { createChangedCheckPlan } = await repoModule('check-changed.mts');
+const refs = { base, head };
+const paths = listChangedPathsFromGit(refs);
+const result = detectChangedLanesForPaths({ ...refs, paths });
+const names = createChangedCheckPlan(result, { ...refs, env: process.env }).commands.map(c => c.name);
+if (!names.length || names.length > 1000) throw Error('unexpected changed plan size');
+writeFileSync(output, JSON.stringify(names));
