@@ -1,0 +1,45 @@
+name: Reviewed 203382 focused replay
+
+on:
+  push:
+    branches: [proof/pr-203382-replay-focused-6cc5f882c79c]
+
+permissions: {}
+
+jobs:
+  mocked-ts:
+    permissions: {}
+    if: >-
+      github.event_name == 'push' && github.repository == 'deepujain/openclaw' &&
+      github.event.repository.fork && github.event.repository.visibility == 'public' && !github.event.repository.private &&
+      github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.event.sender.login == 'deepujain' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/proof/pr-203382-replay-focused-6cc5f882c79c' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Verify the saved tree and run offline service fixtures
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          umask 077
+          [[ $RUNNER_ENVIRONMENT/$RUNNER_OS/$RUNNER_ARCH == github-hosted/Linux/X64 && $(uname -m) == x86_64 ]]
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $GITHUB_SHA == "$GITHUB_WORKFLOW_SHA" ]]
+          branch=proof/pr-203382-replay-focused-6cc5f882c79c
+          [[ $GITHUB_WORKFLOW_REF == "deepujain/openclaw/.github/workflows/proof93.yml@refs/heads/$branch" ]]
+          root=$(mktemp -d); cd "$root"; mkdir home git; cd git
+          exec env -i PATH=/usr/bin:/bin HOME="$root/home" LC_ALL=C CONTROL_SHA="$GITHUB_SHA" BRANCH="$branch" \
+            GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 /bin/bash --noprofile --norc -seu -o pipefail <<'CONTROL'
+          umask 077; git init -q --template=
+          GIT_ALLOW_PROTOCOL=https git -c credential.helper= -c http.followRedirects=false fetch -q --no-tags --no-recurse-submodules --depth=2 https://github.com/deepujain/openclaw.git "refs/heads/$BRANCH"
+          [[ $(git rev-parse FETCH_HEAD) == "$CONTROL_SHA" ]]; export GIT_ALLOW_PROTOCOL=file
+          printf '%s\n' 'deepujain namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQv0guRDZuypp2DBrOSMmQ5K1eg4unWG52jTVNUM0BF' > ../allowed-signers
+          verify=(git -c gpg.format=ssh -c gpg.ssh.program=/usr/bin/ssh-keygen -c "gpg.ssh.allowedSignersFile=$(realpath ../allowed-signers)" -c gpg.openpgp.program=/bin/false -c gpg.x509.program=/bin/false -c gpg.minTrustLevel=fully)
+          "${verify[@]}" verify-commit "$CONTROL_SHA" >/dev/null 2>&1 || { echo 'BLOCKED control signature'; exit 2; }
+          [[ $("${verify[@]}" show -s --format='%G? %GF %GS' "$CONTROL_SHA") == 'G SHA256:xk9gnP/BEr4xslTGkiS8sEO8POnsQLKpMTRfZcsTM8c deepujain' ]]
+          git cat-file blob "$CONTROL_SHA:.github/proof93/linux-ts.sh" > ../worker
+          printf '%s  ../worker\n' 4f1e6af1594b592a0262bcfe932650f72d0fc9cb8329e795a9aa777c73a775db | sha256sum --check --status
+          exec /bin/bash --noprofile --norc ../worker
+          CONTROL
