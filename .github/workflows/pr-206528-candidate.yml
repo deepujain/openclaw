@@ -1,0 +1,72 @@
+name: Attachment recovery candidate proof
+on:
+  push:
+    branches: [proof/pr-206528-candidate-c4c88fa14e0b-browser-v2]
+permissions: {}
+jobs:
+  proof:
+    if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.event.created && !github.event.deleted && github.event.repository.fork && !github.event.repository.private
+    name: Attachment recovery (browser and upgrade)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Read the immutable proof control without credentials
+        shell: bash
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$WORKFLOW_SHA"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = refs/heads/proof/pr-206528-candidate-c4c88fa14e0b-browser-v2
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          git init -q --template= "$RUNNER_TEMP/proof-git"
+          git -C "$RUNNER_TEMP/proof-git" -c credential.helper= fetch --depth=1 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
+          test "$(git -C "$RUNNER_TEMP/proof-git" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          mkdir "$RUNNER_TEMP/control"
+          git -C "$RUNNER_TEMP/proof-git" archive "$GITHUB_SHA" | tar -x -C "$RUNNER_TEMP/control"
+          printf 'run=%s control=%s ref=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$GITHUB_REF"
+      - name: Prepare a disposable uncredentialed container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -t pr-206528-proof - < "$RUNNER_TEMP/control/Dockerfile"
+          docker network create --opt com.docker.network.bridge.name=br-proof206528 proof206528
+          sudo iptables -I INPUT -i br-proof206528 -j REJECT
+          for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 168.63.129.16/32; do
+            sudo iptables -I DOCKER-USER -i br-proof206528 -d "$cidr" -j REJECT
+          done
+          install -m 0777 -d "$RUNNER_TEMP/proof-output"
+      - name: Verify the source tree and exercise it
+        shell: bash
+        env:
+          LANE: browser
+        run: |
+          set -euo pipefail
+          stop=$(openssl rand -hex 32)
+          echo "::stop-commands::$stop"
+          trap 'echo "::$stop::"' EXIT
+          docker run --rm --init --network proof206528 --cap-drop ALL --security-opt no-new-privileges --shm-size=1g \
+            --mount "type=bind,src=$RUNNER_TEMP/control,dst=/control,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/proof-output,dst=/output" \
+            pr-206528-proof bash /control/qualify.sh "$LANE"
+      - name: Select only the synthetic chat screenshots
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo install -d -o 1000 -g 1000 -m 0755 "$RUNNER_TEMP/approved-png"
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m \
+            --mount "type=bind,src=$RUNNER_TEMP/control,dst=/control,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/proof-output,dst=/input,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/approved-png,dst=/output" \
+            pr-206528-proof /usr/bin/python3 -I /control/collect.py /input /output
+          sha256sum "$RUNNER_TEMP/approved-png/"*.png
+      - name: Save the synthetic chat screenshots
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: attachment-recovery-c4c88fa14e0b
+          path: ${{ runner.temp }}/approved-png/*.png
+          if-no-files-found: error
+          retention-days: 7
