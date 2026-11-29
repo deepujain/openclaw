@@ -1,7 +1,7 @@
 {
   "state": "ready",
-  "previousTree": "a7beacc8f753315171572f3fa6db10f6463fafc8",
-  "sourceTree": "09633db34789c8ccc85b08cd38604756728d80e5",
+  "previousTree": "d008156d82444fc2ff61011e8da83d5451c2a942",
+  "sourceTree": "fdc68bd61702b31ba7f0cebf1c077b29f351a2ed",
   "deltaSha256": "db6b43ca0376362cfd49bb0413186f6f60c2d40686dcb0660b31308bca6d8c54",
   "cases": [
     {"finding":"dev-retired-during-lookup","file":"src/infra/update-startup-refresh.test.ts","title":"does not restore a retired countdown after a pending Git commit lookup","line":325,"messageContains":"to match object"},

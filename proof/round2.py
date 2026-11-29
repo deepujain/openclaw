@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 PROOF = Path('/proof')
-PREVIOUS = 'a7beacc8f753315171572f3fa6db10f6463fafc8'
+PREVIOUS = 'd008156d82444fc2ff61011e8da83d5451c2a942'
 FINDINGS = {'dev-retired-during-lookup', 'host-event-during-failure-format', 'stable-null-sha-no-error'}
 
 

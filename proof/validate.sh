@@ -25,7 +25,7 @@ while IFS= read -r line || [[ -n $line ]]; do
 done < /proof/pins.env
 [[ ${#pins[@]} == 5 ]] || die 'incomplete pins.env'
 base=${pins[BASE_SHA]} head=${pins[HEAD_SHA]} previous=${pins[SOURCE_TREE]}
-[[ $base == b474c450671a20d838020d6ba664c7f355b623c2 ]] || die 'unexpected base commit'
+[[ $base == a736683d51e0b676d3c91a4684cb301ec944daaf ]] || die 'unexpected base commit'
 printf '%s  %s\n' "${pins[SOURCE_SHA256]}" /proof/source.patch \
   "${pins[REGRESSION_SHA256]}" /proof/regression.patch | sha256sum --check --strict -
 
@@ -41,6 +41,16 @@ if [[ $side == setup ]]; then
   npm install --prefix "$HOME/tools" --no-audit --no-fund pnpm@12.15.0 bun@1.4.4
   node --version; pnpm --version
   pnpm install --frozen-lockfile
+  grep -Fxq 'const KNIP_VERSION = "6.40.0";' scripts/deadcode-knip-runner.mts || die 'export scanner version changed'
+  pnpm dlx --package knip@6.40.0 knip --version
+  node --import ./scripts/tsx.mjs --input-type=module - <<'NATIVE'
+import assert from 'node:assert/strict';
+import {resolveFsSafePackageManifest} from './scripts/lib/fs-safe-windows-helper-asset.mts';
+import {prepareWorkerDarwinNativeAssets} from './scripts/lib/fs-safe-worker-native-assets.mts';
+const root = process.cwd();
+const assets = await prepareWorkerDarwinNativeAssets(root, resolveFsSafePackageManifest(root));
+assert.deepEqual(assets.map(asset => asset.fileName).sort(), ['fs-safe-darwin-arm64.node', 'fs-safe-darwin-x64.node']);
+NATIVE
   exit
 fi
 [[ $(ls -1 /sys/class/net) == lo ]] || die 'product evaluation requires --network none'

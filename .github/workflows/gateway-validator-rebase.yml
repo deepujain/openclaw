@@ -1,7 +1,7 @@
 name: Round two — base ownership, previous regressions, repaired candidate
 on:
   push:
-    branches: [proof/pr-200910-candidate-09633db34789-r1]
+    branches: [proof/pr-200910-candidate-fdc68bd61702-r2]
 permissions: {}
 env:
   GIT_NO_LAZY_FETCH: '1'
@@ -22,7 +22,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$GITHUB_REF" = refs/heads/proof/pr-200910-candidate-09633db34789-r1
+          test "$GITHUB_REF" = refs/heads/proof/pr-200910-candidate-fdc68bd61702-r2
           test "$WORKFLOW_SHA" = "$GITHUB_SHA"
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
           mkdir -m 700 "$RUNNER_TEMP/harness" "$RUNNER_TEMP/work" "$RUNNER_TEMP/result" "$RUNNER_TEMP/verified"
@@ -30,10 +30,10 @@ jobs:
           git init -q --template=
           git -c credential.helper= fetch -q --depth=2 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git cat-file -p FETCH_HEAD | sed -n '/^$/q;s/^parent //p')" = 8d42168dcea61c672c0493713e52cf68ad81e152
-          test "$(git rev-parse 'FETCH_HEAD^1^{tree}')" = 95c6b0ddf3be2ba7d7b39dbdd2860ff12a68b30a
+          test "$(git cat-file -p FETCH_HEAD | sed -n '/^$/q;s/^parent //p')" = 2a5a17eadd74205b2ac07416d188ed5c66ffb099
+          test "$(git rev-parse 'FETCH_HEAD^1^{tree}')" = 753828397648c25dc9ae4004be57fb44612ea663
           git restore --source=FETCH_HEAD --worktree -- proof
-          printf '%s  proof/round2.json\n' 876c0ab2065c70961b37473245b97cc280709d9a9cf17d5211a4c5f29b68cdf8 | sha256sum --check --strict -
+          printf '%s  proof/round2.json\n' db4c947068228364a25afadd991682f047d3f3bc7a017002f6d4161fade8bc65 | sha256sum --check --strict -
           jq -e '.state == "ready" and (.sourceTree | test("^[0-9a-f]{40}$"))' proof/round2.json >/dev/null
           digest=$(jq -er '.deltaSha256 | select(test("^[0-9a-f]{64}$"))' proof/round2.json)
           printf '%s  proof/round2.patch\n' "$digest" | sha256sum --check --strict -
@@ -130,7 +130,7 @@ jobs:
           test "$(wc -c < SHA256SUMS)" -eq 80
           LC_ALL=C grep -Ex '[0-9a-f]{64}  predicates\.js' SHA256SUMS
           sha256sum -c SHA256SUMS
-          base=b474c450671a20d838020d6ba664c7f355b623c2
+          base=a736683d51e0b676d3c91a4684cb301ec944daaf
           head=3ed438342fed2b095ad605a6bf27346f21734106
           source=$(jq -er '.sourceTree | select(test("^[0-9a-f]{40}$"))' "$RUNNER_TEMP/harness/proof/round2.json")
           validator=packages/gateway-protocol/src/compiled/protocol.generated/predicates.js
@@ -140,7 +140,7 @@ jobs:
           test "$(git rev-parse FETCH_HEAD)" = "$base"
           git read-tree "$base"
           git apply --cached "$RUNNER_TEMP/harness/proof/source.patch"
-          test "$(git write-tree)" = a7beacc8f753315171572f3fa6db10f6463fafc8
+          test "$(git write-tree)" = d008156d82444fc2ff61011e8da83d5451c2a942
           git apply --cached "$RUNNER_TEMP/harness/proof/round2.patch"
           test "$(git write-tree)" = "$source"
           blob=$(git hash-object -w "$RUNNER_TEMP/validator/predicates.js")
@@ -163,7 +163,7 @@ jobs:
           SIDE: ${{ matrix.side }}
         run: |
           set -euo pipefail
-          tree=159c3d99a5ee9febe7cf7734968d52d2abe4ee24
+          tree=bbca094028648c23a273c69ee16ad2af60e4bede
           if [[ "$SIDE" == candidate ]]; then
             tree=$(sed -n 's/^tree=//p' "$RUNNER_TEMP/validator/tree.txt")
           fi
