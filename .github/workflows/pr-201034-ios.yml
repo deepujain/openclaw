@@ -1,7 +1,7 @@
 name: iOS Talk mode-switch proof for 201034
 on:
   push:
-    branches: [proof/pr-201034-ios-ec2a608bc756-d17b40]
+    branches: [proof/pr-201034-ios-ec2a608bc756-0e02c7]
 permissions: {}
 jobs:
   regression:
@@ -18,9 +18,17 @@ jobs:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
-          test "$RUNNER_ENVIRONMENT/$RUNNER_OS/$(uname -m)" = github-hosted/macOS/arm64
-          test "$GITHUB_SHA" = "$WORKFLOW_SHA"
-          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${SSH_AUTH_SOCK:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          die() { echo "$1" >&2; exit 1; }
+          test "$RUNNER_ENVIRONMENT/$RUNNER_OS/$(uname -m)" = github-hosted/macOS/arm64 || die 'Not a GitHub-hosted arm64 Mac.'
+          test "$GITHUB_SHA" = "$WORKFLOW_SHA" || die 'Event and workflow SHAs differ.'
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" || die 'A GitHub or OIDC credential is present.'
+          if [[ -n ${SSH_AUTH_SOCK:-} ]]; then
+            status=0; agent_state=$(LC_ALL=C /usr/bin/ssh-add -l 2>&1) || status=$?
+            [[ $status == 1 && $agent_state == 'The agent has no identities.' ]] || die 'SSH agent has identities or could not be verified empty.'
+            unset agent_state SSH_AUTH_SOCK
+            echo 'Verified the default SSH agent has no identities.'
+          fi
+          echo 'Runner identity, workflow revision and credential checks passed.'
           export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
           git init -q --template=
           git -c credential.helper= fetch -q --no-tags --depth=1 https://github.com/deepujain/openclaw.git "$GITHUB_REF"
