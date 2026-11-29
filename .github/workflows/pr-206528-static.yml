@@ -1,24 +1,14 @@
-name: Attachment recovery exact-tree qualification
+name: Attachment recovery changed-path qualification
 on:
   push:
-    branches: [proof/pr-206528-766cc461-943da73f]
+    branches: [proof/pr-206528-766cc461-r2-changed]
 permissions: {}
 jobs:
   qualify:
     if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.event.created && !github.event.deleted && github.event.repository.fork && !github.event.repository.private
-    name: Attachment recovery (${{ matrix.lane }})
+    name: Attachment recovery (changed)
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.minutes }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {lane: cases-base, minutes: 15}
-          - {lane: cases-candidate, minutes: 35}
-          - {lane: staged, minutes: 45}
-          - {lane: changed, minutes: 215}
-          - {lane: package-base, minutes: 50}
-          - {lane: package-candidate, minutes: 50}
+    timeout-minutes: 215
     steps:
       - name: Verify the proof control
         env:
@@ -27,14 +17,20 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$GITHUB_SHA" = "$WORKFLOW_SHA"
-          test "$GITHUB_REF" = refs/heads/proof/pr-206528-766cc461-943da73f
-          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
-          git init -q --template= "$RUNNER_TEMP/proof-git"
-          git -C "$RUNNER_TEMP/proof-git" -c credential.helper= fetch -q --depth=1 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
-          test "$(git -C "$RUNNER_TEMP/proof-git" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_REF" = refs/heads/proof/pr-206528-766cc461-r2-changed
+          install -d -m 0700 "$RUNNER_TEMP/public-git-home"
+          public_git=(env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/public-git-home" LC_ALL=C
+            GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
+            /usr/bin/git -c credential.helper= -c core.hooksPath=/dev/null -c http.followRedirects=false)
+          "${public_git[@]}" init -q --template= "$RUNNER_TEMP/proof-git"
+          "${public_git[@]}" -C "$RUNNER_TEMP/proof-git" fetch -q --depth=1 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
+          test "$("${public_git[@]}" -C "$RUNNER_TEMP/proof-git" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
           mkdir "$RUNNER_TEMP/control"
-          git -C "$RUNNER_TEMP/proof-git" archive "$GITHUB_SHA" | tar -x -C "$RUNNER_TEMP/control"
+          "${public_git[@]}" -C "$RUNNER_TEMP/proof-git" archive "$GITHUB_SHA" | tar -x -C "$RUNNER_TEMP/control"
           printf 'control=%s ref=%s\n' "$GITHUB_SHA" "$GITHUB_REF"
+      - name: Fetch the pinned public upstream objects
+        timeout-minutes: 8
+        run: bash "$RUNNER_TEMP/control/seed-public-base.sh"
       - name: Start a disposable secretless container
         run: |
           set -euo pipefail
@@ -51,61 +47,15 @@ jobs:
           test "$cpus" -ge 1
           install -m 0777 -d "$RUNNER_TEMP/proof-output"
           docker run -d --name proof --init --network proof206528 --cap-drop ALL --security-opt no-new-privileges --shm-size=1g --memory "${mem}m" --memory-swap "${mem}m" --cpus "$cpus" --pids-limit 2048 \
+            --mount "type=bind,src=$RUNNER_TEMP/public-base-seed,dst=/seed,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/control,dst=/control,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/proof-output,dst=/output" \
             attachment-proof sleep infinity
           df -h "$RUNNER_TEMP" /var/lib/docker
           printf 'container budget: %s MiB, %s CPUs\n' "$mem" "$cpus"
-      - name: Bind the staged tree to its base
-        run: bash "$RUNNER_TEMP/control/run-step.sh" "${{ matrix.lane == 'cases-base' && 'prepare-base' || 'prepare' }}"
+      - name: Bind the candidate to its pinned base
+        run: bash "$RUNNER_TEMP/control/run-step.sh" prepare
       - name: Install the pinned dependencies
-        id: install
-        if: startsWith(matrix.lane, 'cases-') || matrix.lane == 'staged' || matrix.lane == 'changed'
-        run: bash "$RUNNER_TEMP/control/run-step.sh" "${{ matrix.lane == 'cases-base' && 'install-base' || 'install' }}"
-      - name: Record the six assertions on the pinned base
-        if: matrix.lane == 'cases-base'
-        run: bash "$RUNNER_TEMP/control/run-step.sh" base
-      - name: Record the six assertions on the candidate
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.lane == 'cases-candidate' }}
-        run: bash "$RUNNER_TEMP/control/run-step.sh" candidate
-      - name: Run the full affected behavior suites
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.lane == 'cases-candidate' }}
-        run: bash "$RUNNER_TEMP/control/run-step.sh" focused
-      - name: Run the staged pre-commit hook
-        if: matrix.lane == 'staged'
-        run: bash "$RUNNER_TEMP/control/run-step.sh" hook
-      - name: Check the previously failing export inventory
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.lane == 'staged' }}
-        run: bash "$RUNNER_TEMP/control/run-step.sh" exports
-      - name: Check the staged Doctor registry
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.lane == 'staged' }}
-        run: bash "$RUNNER_TEMP/control/run-step.sh" doctor
-      - name: Check the staged database worker inventory
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.lane == 'staged' }}
-        run: bash "$RUNNER_TEMP/control/run-step.sh" ratchet
-      - name: Run check changed on the candidate with component receipts
-        if: matrix.lane == 'changed'
+        run: bash "$RUNNER_TEMP/control/run-step.sh" install
+      - name: Run check changed with component receipts
         run: bash "$RUNNER_TEMP/control/run-step.sh" changed
-      - name: Build the tested revision and exercise its Gateway and browser
-        if: startsWith(matrix.lane, 'package-')
-        run: bash "$RUNNER_TEMP/control/run-step.sh" "${{ matrix.lane }}"
-      - name: Select only the synthetic chat screenshots
-        if: success() && startsWith(matrix.lane, 'package-')
-        run: |
-          set -euo pipefail
-          docker stop proof
-          sudo install -d -o 1000 -g 1000 -m 0755 "$RUNNER_TEMP/approved-png"
-          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m \
-            --mount "type=bind,src=$RUNNER_TEMP/control,dst=/control,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/proof-output,dst=/input,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/approved-png,dst=/output" \
-            attachment-proof /usr/bin/python3 -I /control/collect.py /input /output "${{ matrix.lane == 'package-base' && 'base' || 'candidate' }}"
-          sha256sum "$RUNNER_TEMP/approved-png/"*.png
-      - name: Save the synthetic chat screenshots
-        if: success() && startsWith(matrix.lane, 'package-')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: attachment-recovery-766cc461-${{ matrix.lane }}
-          path: ${{ runner.temp }}/approved-png/*.png
-          if-no-files-found: error
-          retention-days: 7

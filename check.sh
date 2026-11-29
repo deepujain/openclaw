@@ -14,8 +14,15 @@ cd "$SOURCE"
 source "$CONTROL/sdk/common.sh"
 init "$stage"
 if [[ $stage == prepare || $stage == prepare-base ]]; then
-  git -c credential.helper= fetch -q --no-tags --depth=2 https://github.com/openclaw/openclaw.git "$published_parent"
-  test "$(git rev-parse FETCH_HEAD)" = "$published_parent"
+  # The hosted control fetched a shallow public object database before starting
+  # the container. The isolated checkout writes only new candidate objects.
+  test -s /seed/shallow
+  test -d /seed/objects/pack
+  test ! -e /seed/objects/info/alternates
+  test ! -e /seed/objects/info/http-alternates
+  printf '%s\n' /seed/objects > "$SOURCE/.git/objects/info/alternates"
+  install -m 0600 /seed/shallow "$SOURCE/.git/shallow"
+  git cat-file -e "$published_parent^{commit}"
   git checkout -q --detach "$published_parent"
   test "$(git rev-parse 'HEAD^{tree}')" = "$base_tree"
   git update-ref refs/remotes/origin/main "$published_parent"
