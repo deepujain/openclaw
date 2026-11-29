@@ -1,0 +1,114 @@
+name: Reviewed 203382 base integration replay
+
+on:
+  push:
+    branches: [proof/pr-203382-base-integration-1eb6573458ca]
+
+permissions: {}
+
+jobs:
+  mocked-ts:
+    permissions: {}
+    if: >-
+      github.event_name == 'push' && github.repository == 'deepujain/openclaw' &&
+      github.event.repository.fork && github.event.repository.visibility == 'public' && !github.event.repository.private &&
+      github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.event.sender.login == 'deepujain' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/proof/pr-203382-base-integration-1eb6573458ca' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - name: Verify the saved tree and run offline service fixtures
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          umask 077
+          [[ $RUNNER_ENVIRONMENT/$RUNNER_OS/$RUNNER_ARCH == github-hosted/Linux/X64 && $(uname -m) == x86_64 ]]
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $GITHUB_SHA == "$GITHUB_WORKFLOW_SHA" ]]
+          branch=proof/pr-203382-base-integration-1eb6573458ca
+          [[ $GITHUB_WORKFLOW_REF == "deepujain/openclaw/.github/workflows/proof93.yml@refs/heads/$branch" ]]
+          root=$(mktemp -d); cd "$root"; mkdir home git; cd git
+          exec env -i PATH=/usr/bin:/bin HOME="$root/home" LC_ALL=C CONTROL_SHA="$GITHUB_SHA" BRANCH="$branch" \
+            GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 /bin/bash --noprofile --norc -seu -o pipefail <<'CONTROL'
+          umask 077; git init -q --template=
+          GIT_ALLOW_PROTOCOL=https git -c credential.helper= -c http.followRedirects=false fetch -q --no-tags --no-recurse-submodules --depth=2 https://github.com/deepujain/openclaw.git "refs/heads/$BRANCH"
+          [[ $(git rev-parse FETCH_HEAD) == "$CONTROL_SHA" ]]; export GIT_ALLOW_PROTOCOL=file
+          printf '%s\n' 'deepujain namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQv0guRDZuypp2DBrOSMmQ5K1eg4unWG52jTVNUM0BF' > ../allowed-signers
+          verify=(git -c gpg.format=ssh -c gpg.ssh.program=/usr/bin/ssh-keygen -c "gpg.ssh.allowedSignersFile=$(realpath ../allowed-signers)" -c gpg.openpgp.program=/bin/false -c gpg.x509.program=/bin/false -c gpg.minTrustLevel=fully)
+          "${verify[@]}" verify-commit "$CONTROL_SHA" >/dev/null 2>&1 || { echo 'BLOCKED control signature'; exit 2; }
+          [[ $("${verify[@]}" show -s --format='%G? %GF %GS' "$CONTROL_SHA") == 'G SHA256:xk9gnP/BEr4xslTGkiS8sEO8POnsQLKpMTRfZcsTM8c deepujain' ]]
+          git cat-file blob "$CONTROL_SHA:.github/proof93/linux-ts.sh" > ../worker
+          printf '%s  ../worker\n' 998ab12b4c82df6eb58200c55d0518302399feb775dc7103567d7ff6734a9154 | sha256sum --check --status
+          exec /bin/bash --noprofile --norc ../worker
+          CONTROL
+
+  mac-inventory:
+    name: macOS GUI worker inventory (no product tests)
+    permissions: {}
+    if: >-
+      github.event_name == 'push' && github.repository == 'deepujain/openclaw' &&
+      github.repository_owner == 'deepujain' && github.event.repository.fork && github.event.repository.visibility == 'public' && !github.event.repository.private &&
+      github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.event.sender.login == 'deepujain' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/proof/pr-203382-base-integration-1eb6573458ca' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha &&
+      github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - name: Check the fresh host and original credential boundary
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          [[ $RUNNER_ENVIRONMENT/$RUNNER_OS/$RUNNER_ARCH == github-hosted/macOS/ARM64 && $(/usr/bin/uname -m) == arm64 && $(/usr/bin/sw_vers -productVersion) == 26.* ]]
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $GITHUB_SHA == "$GITHUB_WORKFLOW_SHA" ]]
+          [[ $GITHUB_WORKFLOW_REF == deepujain/openclaw/.github/workflows/proof93.yml@refs/heads/proof/pr-203382-base-integration-1eb6573458ca ]]
+          printf '%s\n' 'Candidate tree 1eb6573458cab394d5fdd215e73e911d0466b027; no checkout or product execution.'
+
+          full_xcode=false
+          for developer in /Applications/Xcode*.app/Contents/Developer; do
+            [[ -x "$developer/usr/bin/xcodebuild" ]] || continue
+            version=$(DEVELOPER_DIR="$developer" /usr/bin/xcodebuild -version 2>/dev/null) || continue
+            [[ "$version" == $'Xcode 26.6\nBuild version 17F113' ]] || continue
+            sdk=$(DEVELOPER_DIR="$developer" /usr/bin/xcrun --sdk macosx --show-sdk-version 2>/dev/null) || continue
+            swift=$(DEVELOPER_DIR="$developer" /usr/bin/xcrun swift --version 2>/dev/null) || continue
+            [[ $sdk =~ ^26\.([0-9]+) && ${BASH_REMATCH[1]} -ge 2 ]] || continue
+            [[ $swift =~ Swift[[:space:]]version[[:space:]]6\.([0-9]+) && ${BASH_REMATCH[1]} -ge 3 ]] || continue
+            full_xcode=true
+            break
+          done
+          controller_uid=$(/usr/bin/id -u)
+          console_uid=$(/usr/bin/stat -f '%u' /dev/console)
+          gui=false
+          if [[ $console_uid -ge 500 ]] && /bin/launchctl print "gui/$console_uid" >/dev/null 2>&1; then gui=true; fi
+          separate_standard_gui=false
+          # Inventory only. An existing session still needs proof of ownership and
+          # credential admission inside the worker before any candidate can run.
+          users=$(/usr/bin/dscl . -list /Users UniqueID)
+          while read -r account uid; do
+            [[ $uid =~ ^[0-9]+$ && $uid -ge 500 && $uid -lt 60000 && $uid != "$controller_uid" ]] || continue
+            [[ $account =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || continue
+            groups=$(/usr/bin/id -G "$account" 2>/dev/null) || continue
+            [[ " $groups " != *" 80 "* && " $groups " != *" 0 "* ]] || continue
+            if /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then separate_standard_gui=true; break; fi
+          done <<< "$users"
+          # Tool availability alone does not certify a booted, isolated guest.
+          tart_installed=false
+          for tool in /opt/homebrew/bin/tart /usr/local/bin/tart; do
+            if [[ -x $tool ]]; then tart_installed=true; break; fi
+          done
+          hypervisor=false
+          if [[ $(/usr/sbin/sysctl -n kern.hv_support 2>/dev/null) == 1 ]]; then hypervisor=true; fi
+          printf 'pinned_full_xcode=%s console_gui=%s distinct_nonadmin_gui=%s tart_installed=%s hypervisor_advertised=%s\n' \
+            "$full_xcode" "$gui" "$separate_standard_gui" "$tart_installed" "$hypervisor"
+          blocked=0
+          for key in GH_TOKEN GITHUB_TOKEN GIT_ASKPASS SSH_AUTH_SOCK SSH_ASKPASS ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL AWS_ACCESS_KEY_ID AWS_SESSION_TOKEN GOOGLE_APPLICATION_CREDENTIALS; do
+            if [[ -n ${!key:-} ]]; then printf 'BLOCKED unexpected credential source: %s (value withheld)\n' "$key"; blocked=1; fi
+          done
+          [[ $blocked == 0 ]]
+          if [[ $full_xcode != true || $gui != true || $separate_standard_gui != true ]]; then
+            echo 'BLOCKED no independently qualified GUI worker identified'
+            exit 2
+          fi
+          echo 'Worker availability only; same-worker ownership and credential admission still required.'
