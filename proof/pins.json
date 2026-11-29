@@ -1,10 +1,45 @@
 {
-  "base": "d68b6d92c96363714e293604937c3714a3336525",
-  "baseTree": "cdfddd4feb995a68ab9ccd276fc7d7a975bd804b",
-  "candidateTree": "170cfaa4a94bebab72d74433438b8504361eb5a6",
-  "testsTree": "01a9565d86f41cf59b0aded29fbf4fea04b612ed",
-  "candidatePatch": "86e09a240527f25bd74ee6d0fd3e4918a579a8b322912eef095155c9cac77c03",
-  "testsPatch": "74566320eb8bfabe180dbf92c55e63cc0f6f1be9900eeaf9233d79846c7f9e38",
+  "base": "03cdb2cef17eefc34d2cb44acb972f14549848c5",
+  "baseTree": "dd22af444c70a17972cce69cc973530546497114",
+  "candidateTree": "39c1ac27ed328f5c9df73982743407fdc4184e5b",
+  "testsTree": "18212b05005fba47a55ba537781edbbca4be6825",
+  "candidatePatch": "c4d8d684039f2e64275dc63a1e30b7950cacde538b78c650542427e2ef5121c8",
+  "testsPatch": "0805cf0fb0a806e9aa65ae819e31903e5d2fafeac06dd0db249179a523598d95",
   "release": "06afb10d3272cc9deaf38ca6a3b7b839d5935638",
-  "validatorBlob": "7fd22c704fd0a5fb0197c371c89d6172981bfacc"
+  "validatorBlob": "7fd22c704fd0a5fb0197c371c89d6172981bfacc",
+  "savedTree": "621962f3e3642fc050106122bf6e02e8dd99fc9e",
+  "savedTestsTree": "cd2061423e8c620d689f66ad7a017ee4e756abb9",
+  "testPaths": [
+    "ui/src/app/overlays-update-triage.test.ts",
+    "ui/src/app/update-confirmation.runtime.test.ts",
+    "ui/src/pages/config/updates-actions.test.tsx"
+  ],
+  "catalogBlob": "82ab46f6513021f254b9607be638d4df52fd5442",
+  "catalogGeneratorBlob": "6da32b5340190b34d07016eb8fb7982adf7b35f8",
+  "testBlobs": {
+    "ui/src/app/overlays-update-triage.test.ts": "6946fd2f872de72428ff849dba30a1b8bb005b98",
+    "ui/src/app/update-confirmation.runtime.test.ts": "4aa6539e83cc518d5147a13859b192f5815841dd",
+    "ui/src/pages/config/updates-actions.test.tsx": "9fa8a47fb8571e747c284a666d0802d482d706fa"
+  },
+  "savedPatch": "229690200f2953715fdc95eccdbbc01a9f4135879a7d6f5bf91f40ff6e83a467",
+  "savedTestsPatch": "252bde752d17efcc9f39acea7ee25d5988316fd17acf6ef32ac9a57da97cc023",
+  "raceSites": {
+    "489": "starting",
+    "490": "id",
+    "491": "id",
+    "492": "id",
+    "493": "id",
+    "494": "id",
+    "495": "id",
+    "510": "closeAck",
+    "511": "closeAck",
+    "512": "closeAck",
+    "513": "closeAck",
+    "514": "closeAck",
+    "515": "closeAck"
+  },
+  "settingsSites": {
+    "retry": 125,
+    "refusal": 147
+  }
 }

@@ -169,6 +169,7 @@ try {
   const wsOrigin = origin.replace('http:', 'ws:');
   let visitingSettings = false, statusReply, statusSocket, runFrame, mutations = 0;
   let replacing = false, replacementRead = false, faultRuns = 0, armed = false;
+  let delayNextRefresh = false, deliverRefresh;
   const retryText = "Update temporarily unavailable in the proof fixture";
   await context.routeWebSocket("**/*", socket => {
     if (new URL(socket.url()).origin !== wsOrigin) { socket.close({code:1008}); return; }
@@ -177,10 +178,14 @@ try {
     const upstream = socket.connectToServer();
     const settingsSocket = visitingSettings;
     const ids = new Set();
+    const delayedIds = new Set();
     const runs = new Set();
     socket.onMessage(payload => {
       const frame = parseFrame(payload);
       if (frame?.type === "req" && settingsSocket && frame.method === "update.status" && (replacement || frame.params?.refreshCheckout === true)) ids.add(frame.id);
+      if (replacement && delayNextRefresh && frame?.type === "req" && frame.method === "update.status" && frame.params?.refreshCheckout === true) {
+        delayNextRefresh = false; delayedIds.add(frame.id);
+      }
       if (frame?.type === "req" && frame.method === "update.run") {
         mutations++;
         if (replacement) {
@@ -201,6 +206,11 @@ try {
         else if (!statusReply) { statusReply = frame.payload; statusSocket = socket; }
       }
       if (frame?.type === "res" && runs.delete(frame.id) && !runFrame) runFrame = frame;
+      if (frame?.type === "res" && delayedIds.delete(frame.id)) {
+        assert.ok(frame.ok && isUpdateStatusResult(frame.payload), "Expected a valid delayed refresh reply");
+        deliverRefresh = () => socket.send(payload);
+        return;
+      }
       socket.send(payload);
     });
   });
@@ -265,6 +275,10 @@ try {
       await verify(modal).toContainText("Couldn’t update OpenClaw.");
       await verify(action("Retry update")).toBeVisible();
     }
+    await page.evaluate(() => document.fonts.ready.then(() => true));
+    const dialogPng = await modal.locator("dialog[open]").screenshot({ type: "png", animations: "disabled" });
+    fs.writeFileSync(join(result, `dialog-${leg}.png`), dialogPng, { flag: "wx", mode: 0o644 });
+    console.log(`[${leg}/managed] dialog-sha256=${sha256(dialogPng)}`);
     await action("Close").click();
     await verify(modal).toHaveCount(0);
     if (fixed) {
@@ -310,6 +324,18 @@ try {
     await action("Close").click(); await verify(modal).toHaveCount(0);
     await verify(status).toContainText(retryText); await verify(update).toBeEnabled();
     tell("same-tab reconnect cleared ownership; a simulated retryable refusal retained Retry");
+    await page.evaluate(() => window.openclawControlUi.navigate("appearance"));
+    await verify(view).not.toBeVisible();
+    delayNextRefresh = true;
+    await page.evaluate(() => window.openclawControlUi.navigate("updates"));
+    await verify.poll(() => typeof deliverRefresh).toBe("function");
+    await verify(update).toBeDisabled();
+    deliverRefresh();
+    await verify(update).toBeEnabled();
+    await verify(status).toContainText(retryText);
+    await verify(ownerRow).toHaveCount(0);
+    assert.equal(faultRuns, 1);
+    tell("a later real status reply preserved the unrelated failure without restoring the previous Gateway owner");
   }
 } catch (err) {
   const message = String(err.message).replace(/(https?|wss?):\/\/[^\s"'<>]+/g, '[URL]').slice(0, 2400);

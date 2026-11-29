@@ -1,0 +1,600 @@
+diff --git a/ui/src/app/overlays-update-triage.test.ts b/ui/src/app/overlays-update-triage.test.ts
+index b337a9c92a15bd5189d4c3fb6f927d787efafb9d..6946fd2f872de72428ff849dba30a1b8bb005b98 100644
+--- a/ui/src/app/overlays-update-triage.test.ts
++++ b/ui/src/app/overlays-update-triage.test.ts
+@@ -226,13 +226,8 @@ it.each([
+     retryable: false,
+   },
+ ])(
+-  "keeps the correlated $label visible over historical success",
++  "keeps the correlated $label separate from the known failed run and its diagnostics",
+   async ({ code, details, retryable }) => {
+-    const previous = updateRunFixture({
+-      status: "succeeded",
+-      phase: "finished",
+-      finishedAtMs: 3_000,
+-    });
+     const message = "Invalid update request parameters";
+     const status = Promise.withResolvers<void>();
+     const request = vi.fn<RequestFn>(async (method, params, options) => {
+@@ -250,22 +245,32 @@ it.each([
+       if (method === "update.status" && (params as { refreshCheckout?: boolean }).refreshCheckout) {
+         await status.promise;
+       }
+-      return method === "update.status" ? { lastRun: previous } : {};
++      return method === "update.status" ? { lastRun: FAILURE } : {};
+     });
+-    const { overlays, expectState } = runTest(request);
+-    await flushMicrotasks();
+-    expect(overlays.snapshot.updateRun).toEqual(previous);
++    const { overlays, onUpdateFailure } = triageTest(request);
++    await expectDiagnosableFailure(overlays);
+     const lateStatus = overlays.refreshUpdateStatus();
+     await overlays.runUpdate();
++    const afterRefusal = overlays.snapshot;
+     status.resolve();
+     await lateStatus;
+-    expectState({
+-      updateStatusBanner: { text: expect.stringContaining(message) },
+-      updateRun: null,
+-      updateRunning: false,
+-    });
++    for (const snapshot of [afterRefusal, overlays.snapshot]) {
++      expect(snapshot).toMatchObject({
++        updateRun: FAILURE,
++        updateRunAcknowledged: false,
++        updateRunning: false,
++        diagnosableUpdateFailureId: FAILURE.runId,
++        updateStatusBanner: { text: expect.stringContaining("Disk is full") },
++        updateAdmissionFailure: { text: expect.stringContaining(message) },
++      });
++      expect(snapshot.updateStatusBanner?.text).not.toContain(message);
++      expect(snapshot.updateAdmissionFailure?.retryable === false).toBe(retryable === false);
++    }
+     expect(overlays.snapshot.updateInstallOwner ?? null).toBeNull();
+-    expect(overlays.snapshot.updateStatusBanner?.retryable === false).toBe(retryable === false);
++    expect(onUpdateFailure).not.toHaveBeenCalled();
++    overlays.diagnoseUpdateFailure(FAILURE.runId);
++    expect(onUpdateFailure).toHaveBeenCalledOnce();
++    expect(onUpdateFailure.mock.calls[0]![0].id).toBe(FAILURE.runId);
+     await overlays.runUpdate();
+     expect(request.mock.calls.filter(([method]) => method === "update.run")).toHaveLength(2);
+   },
+diff --git a/ui/src/app/update-confirmation.runtime.test.ts b/ui/src/app/update-confirmation.runtime.test.ts
+index 450da33b256c068a35fcd56d7d29626c1bee452d..4aa6539e83cc518d5147a13859b192f5815841dd 100644
+--- a/ui/src/app/update-confirmation.runtime.test.ts
++++ b/ui/src/app/update-confirmation.runtime.test.ts
+@@ -1,15 +1,22 @@
+ /* @vitest-environment jsdom */
+ 
++import { within } from "@solidjs/testing-library";
++import { createComponent } from "solid-js";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import { retainGatewayResponsePayload } from "../../../packages/gateway-client/src/protocol-request.js";
+ import { createDeferred } from "../../../test/helpers/promise.js";
+ import { GatewayRequestError } from "../api/gateway-connect-errors.ts";
+ import type { UpdateAvailable, UpdateScheduleState } from "../api/types.ts";
++import { UpdatesPage } from "../pages/config/updates-page.tsx";
++import { createUpdatesViewProps } from "../pages/config/updates.test-support.ts";
++import { CustodianAlertCard } from "../pages/custodian/custodian-alert-card.tsx";
+ import { findButton } from "../test-helpers/dom-probe.ts";
+ import { getRenderedModalDialog, installDialogPolyfill } from "../test-helpers/modal-dialog.ts";
++import { mountSolid } from "../test-helpers/mount-solid.ts";
+ import { restorePropertyDescriptor } from "../test-helpers/property-descriptor.ts";
+ import { flush, waitForSolid } from "../test-helpers/solid-settle.ts";
+ import { createUpdateRunFixture } from "../test-helpers/update-run.ts";
++import type { ApplicationContext } from "./context.ts";
+ import { client, flushMicrotasks, type RequestFn } from "./overlays-access.test-support.ts";
+ import { createApplicationOverlays } from "./overlays.ts";
+ import { confirmAndStartUpdateRuntime } from "./update-confirmation.runtime.tsx";
+@@ -364,8 +371,8 @@ it("shows a simple starting state until the progress report arrives", async () =
+   let operation: Promise<void> | undefined;
+   const settled = confirmAndStartUpdateRuntime({
+     isCurrentTarget: overlays.captureUpdateTarget(),
+-    startGatewayUpdate: () => {
+-      operation = overlays.runUpdate();
++    startGatewayUpdate: (token) => {
++      operation = overlays.runUpdate(token);
+     },
+     watchUpdateProgress: createUpdateProgressWatcher({ gateway: harness.gateway, overlays }),
+     updateAvailable: UPDATE_AVAILABLE,
+@@ -410,6 +417,448 @@ it("shows a simple starting state until the progress report arrives", async () =
+   }
+ });
+ 
++function mountUpdateSettings(
++  request: RequestFn,
++  hooks?: Parameters<typeof createApplicationOverlays>[1],
++) {
++  const { gateway, update } = updateRunHarness(request);
++  update({
++    hello: {
++      ...gateway.snapshot.hello!,
++      features: { methods: ["update.run", "update.status"] },
++    },
++  });
++  const overlays = createApplicationOverlays(gateway, hooks);
++  const runUpdate = vi.spyOn(overlays, "runUpdate");
++  const context = {
++    gateway,
++    overlays,
++    config: { current: { serverVersion: "1.0.0" }, subscribe: () => () => undefined },
++    nativeDeviceSettings: null,
++  } as unknown as ApplicationContext;
++  const settings = mountSolid(() =>
++    createComponent(UpdatesPage, {
++      ...createUpdatesViewProps(),
++      context,
++      onCheckStatus: () => overlays.refreshUpdateStatus(),
++    }),
++  );
++  return { context, overlays, runUpdate, settings, updateGateway: update };
++}
++
++it.each(["close before acceptance", "wait for the accepted run"] as const)(
++  "keeps another operator’s failed row in Settings, not the initiating dialog: %s",
++  async (outcome) => {
++    const accepted = createDeferred<{ runId: string }>();
++    const other = createUpdateRunFixture({
++      runId: "d4d010bb-f014-4fbc-8d14-7fdc4cfa575f",
++      phase: "finished",
++      status: "failed",
++      reason: "Other operator install failed",
++      finishedAtMs: 2,
++    });
++    const own = createUpdateRunFixture({ createdAtMs: 3, updatedAtMs: 4 });
++    let lastRun: typeof other | null = null;
++    const request = vi.fn<RequestFn>(async (method, params, options) => {
++      if (method === "update.run") {
++        options?.onSent?.("initiating-request");
++        return accepted.promise;
++      }
++      if (method === "update.runs.get") {
++        return { run: (params as { runId: string }).runId === own.runId ? own : lastRun };
++      }
++      return method === "update.status" ? { updateAvailable: UPDATE_AVAILABLE, lastRun } : {};
++    });
++    const { overlays, runUpdate, settings } = mountUpdateSettings(request);
++    try {
++      await overlays.refreshUpdateStatus();
++      flush();
++      settings.getByRole("button", { name: "Update Gateway…" }).click();
++      const { modal } = await getRenderedModalDialog(document.body);
++      findButton("Update and restart").click();
++      await waitForSolid(() =>
++        expect(request.mock.calls.filter(([method]) => method === "update.run")).toHaveLength(1),
++      );
++      lastRun = other;
++      await overlays.refreshUpdateStatus();
++      await waitForSolid(() => {
++        const row = settings.container.querySelector(".update-run-view");
++        expect(row?.getAttribute("data-run-id")).toBe(other.runId);
++        expect(row?.getAttribute("data-run-status")).toBe("failed");
++      });
++      expect.soft(modal.textContent).toContain("Starting update…");
++      expect
++        .soft(
++          modal.querySelector(".update-run-view")?.getAttribute("data-run-id") ?? null,
++          `Pending update.run: initiating dialog must not display foreign run ${other.runId}`,
++        )
++        .toBeNull();
++      if (outcome === "wait for the accepted run") {
++        accepted.resolve({ runId: own.runId });
++        await waitForSolid(() =>
++          expect(modal.querySelector(".update-run-view")?.getAttribute("data-run-id")).toBe(
++            own.runId,
++          ),
++        );
++      } else {
++        expect(overlays.snapshot.updateRunAcknowledged).toBe(false);
++      }
++      findButton("Close").click();
++      expect(modal.isConnected).toBe(false);
++      if (outcome === "close before acceptance") {
++        expect(overlays.snapshot.updateRun?.runId).toBe(other.runId);
++        expect
++          .soft(
++            overlays.snapshot.updateRunAcknowledged,
++            `Close before acceptance: initiating dialog must not acknowledge foreign run ${other.runId}`,
++          )
++          .toBe(false);
++        accepted.resolve({ runId: own.runId });
++      }
++      await runUpdate.mock.results[0]!.value;
++      await vi.dynamicImportSettled();
++      flush();
++      expect(overlays.snapshot.updateRun?.runId).toBe(own.runId);
++      expect(document.body.querySelector("openclaw-modal-dialog")).toBeNull();
++      expect(request.mock.calls.filter(([method]) => method === "update.run")).toHaveLength(1);
++    } finally {
++      accepted.resolve({ runId: own.runId });
++      await runUpdate.mock.results[0]?.value;
++      document.body
++        .querySelector("openclaw-modal-dialog")
++        ?.dispatchEvent(new Event("modal-cancel"));
++      settings.unmount();
++      overlays.dispose();
++    }
++  },
++);
++
++it("keeps newer shared history in Settings when the accepted run’s targeted read finishes later", async () => {
++  const own = createUpdateRunFixture({ status: "succeeded", phase: "finished", finishedAtMs: 2 });
++  const other = createUpdateRunFixture({
++    runId: "d07617ca-c2e4-401f-9aa9-f45119ed5979",
++    trigger: "cli",
++    status: "failed",
++    phase: "finished",
++    createdAtMs: 3,
++    updatedAtMs: 4,
++    finishedAtMs: 4,
++    reason: "Other operator install failed",
++  });
++  const accepted = createDeferred<{ runId: string }>();
++  const shared = createDeferred<{ lastRun: typeof other }>();
++  const targeted = createDeferred<{ run: typeof own }>();
++  let delayShared = false;
++  const request = vi.fn<RequestFn>(async (method, params, options) => {
++    if (method === "update.run") {
++      options?.onSent?.("initiating-request");
++      return accepted.promise;
++    }
++    if (method === "update.runs.get" && (params as { runId: string }).runId === own.runId) {
++      return targeted.promise;
++    }
++    if (method === "update.status") {
++      return delayShared ? shared.promise : { updateAvailable: UPDATE_AVAILABLE };
++    }
++    return {};
++  });
++  const { overlays, runUpdate, settings } = mountUpdateSettings(request);
++  const renderedId = (root: ParentNode) =>
++    root.querySelector(".update-run-view")?.getAttribute("data-run-id") ?? null;
++  try {
++    await overlays.refreshUpdateStatus("background");
++    flush();
++    settings.getByRole("button", { name: "Update Gateway…" }).click();
++    const { modal } = await getRenderedModalDialog(document.body);
++    findButton("Update and restart").click();
++    await waitForSolid(() =>
++      expect(request.mock.calls.filter(([method]) => method === "update.run")).toHaveLength(1),
++    );
++    delayShared = true;
++    const refresh = overlays.refreshUpdateStatus("background");
++    accepted.resolve({ runId: own.runId });
++    await waitForSolid(() =>
++      expect(request).toHaveBeenCalledWith("update.runs.get", { runId: own.runId }),
++    );
++    shared.resolve({ lastRun: other });
++    await refresh;
++    await waitForSolid(() => {
++      const row = settings.container.querySelector(".update-run-view");
++      expect(row?.getAttribute("data-run-id")).toBe(other.runId);
++      expect(row?.getAttribute("data-run-status")).toBe("failed");
++    });
++    expect(modal.textContent).toContain("Starting update…");
++    expect(renderedId(modal)).toBeNull();
++
++    targeted.resolve({ run: own });
++    await runUpdate.mock.results[0]!.value;
++    await waitForSolid(() => {
++      expect(renderedId(modal), "The initiating dialog must show its accepted run").toBe(own.runId);
++      expect(renderedId(settings.container), "Settings must retain the newer failed run").toBe(
++        other.runId,
++      );
++    });
++    findButton("Close").click();
++    expect(modal.isConnected).toBe(false);
++    expect(overlays.snapshot.updateRunAcknowledged).toBe(false);
++    expect(request.mock.calls.filter(([method]) => method === "update.run")).toHaveLength(1);
++  } finally {
++    accepted.resolve({ runId: own.runId });
++    shared.resolve({ lastRun: other });
++    targeted.resolve({ run: own });
++    await runUpdate.mock.results[0]?.value;
++    document.body.querySelector("openclaw-modal-dialog")?.dispatchEvent(new Event("modal-cancel"));
++    settings.unmount();
++    overlays.dispose();
++  }
++});
++
++it.each([
++  {
++    name: "Check status re-reads the accepted run without replacing newer shared history",
++    retry: true,
++  },
++  {
++    name: "Settings advances past older delayed history when the accepted run finishes",
++    retry: false,
++  },
++])("$name", async ({ retry }) => {
++  const own = createUpdateRunFixture({
++    createdAtMs: 10,
++    updatedAtMs: 20,
++    finishedAtMs: 20,
++    status: "succeeded",
++    phase: "finished",
++  });
++  const other = createUpdateRunFixture({
++    runId: "4937e2ba-9021-4565-ae25-7ca3d8a87ae9",
++    createdAtMs: retry ? 30 : 1,
++    updatedAtMs: retry ? 31 : 2,
++    finishedAtMs: retry ? 31 : 2,
++    status: "failed",
++    phase: "finished",
++    trigger: "cli",
++  });
++  const delayed = createDeferred();
++  const targeted = createDeferred<{ run: typeof own }>();
++  const readOwn = vi.fn(async () => ({ run: own })).mockImplementationOnce(() => targeted.promise);
++  let latest: typeof own | null = null;
++  let nextStatusGate: Promise<void> | undefined;
++  const request = vi.fn<RequestFn>(async (method, params, options) => {
++    if (method === "update.status") {
++      const lastRun = latest;
++      const gate = nextStatusGate;
++      nextStatusGate = undefined;
++      await gate;
++      return { updateAvailable: UPDATE_AVAILABLE, lastRun };
++    }
++    if (method === "update.run") {
++      options?.onSent?.("initiating-request");
++      return { runId: own.runId };
++    }
++    if (method === "update.runs.get") {
++      const id = (params as { runId: string }).runId;
++      return id === own.runId ? readOwn() : { run: id === other.runId ? other : null };
++    }
++    return {};
++  });
++  const { settings, overlays, runUpdate } = mountUpdateSettings(request);
++  const rowId = (root: ParentNode) =>
++    root.querySelector(".update-run-view")?.getAttribute("data-run-id");
++  try {
++    await overlays.refreshUpdateStatus("background");
++    flush();
++    settings.getByRole("button", { name: "Update Gateway…" }).click();
++    const { modal } = await getRenderedModalDialog(document.body);
++    latest = other;
++    nextStatusGate = delayed.promise;
++    const shared = overlays.refreshUpdateStatus("background");
++    within(modal).getByRole("button", { name: "Update and restart" }).click();
++    await waitForSolid(() => expect(readOwn).toHaveBeenCalledOnce());
++    delayed.resolve();
++    await shared;
++    await waitForSolid(() => expect(rowId(settings.container)).toBe(other.runId));
++    expect(rowId(modal)).toBeUndefined();
++
++    const readError = "Accepted run progress temporarily unavailable";
++    if (retry) {
++      targeted.reject(new Error(readError));
++      await runUpdate.mock.results[0]!.value;
++      await waitForSolid(() => expect(modal.textContent).toContain(readError));
++      expect(overlays.snapshot.updateReconciliationPending).toBe(true);
++      expect(readOwn).toHaveBeenCalledOnce();
++      within(modal).getByRole("button", { name: "Check status" }).click();
++      await waitForSolid(() => expect(readOwn.mock.calls.length).toBeGreaterThan(1));
++    } else {
++      latest = own;
++      targeted.resolve({ run: own });
++      await runUpdate.mock.results[0]!.value;
++    }
++    await waitForSolid(() => {
++      expect(rowId(modal)).toBe(own.runId);
++      expect(modal.querySelector(".update-run-view")?.getAttribute("data-run-status")).toBe(
++        "succeeded",
++      );
++      expect(rowId(settings.container)).toBe(retry ? other.runId : own.runId);
++      expect(overlays.snapshot.updateReconciliationPending).toBe(false);
++    });
++    expect(modal.textContent).not.toContain(readError);
++    expect(request.mock.calls.filter(([method]) => method === "update.run")).toHaveLength(1);
++  } finally {
++    delayed.resolve();
++    targeted.resolve({ run: own });
++    await runUpdate.mock.results[0]?.value;
++    document.body.querySelector("openclaw-modal-dialog")?.dispatchEvent(new Event("modal-cancel"));
++    settings.unmount();
++    overlays.dispose();
++  }
++});
++
++it("reopens cached host guidance from Custodian without installing again or adopting shared history", async () => {
++  const guidance = "Use the desktop app to install the update.";
++  const history = createUpdateRunFixture({ status: "failed", phase: "finished", finishedAtMs: 2 });
++  const request = vi.fn<RequestFn>(async (method, _params, options) => {
++    if (method === "update.run") {
++      options?.onSent?.("host-managed-request");
++      const refusal = new GatewayRequestError({
++        code: "UNAVAILABLE",
++        message: "Host-managed installation",
++        retryable: false,
++        details: {
++          reason: "host-owned-install",
++          installOwner: {
++            schemaVersion: 1,
++            owner: "desktop-app",
++            displayName: "Desktop",
++            updateHint: guidance,
++          },
++        },
++      });
++      retainGatewayResponsePayload(refusal, undefined);
++      throw refusal;
++    }
++    return method === "update.status"
++      ? { updateAvailable: UPDATE_AVAILABLE, lastRun: history }
++      : {};
++  });
++  const { context, settings, overlays } = mountUpdateSettings(request);
++  const card = mountSolid(() =>
++    createComponent(CustodianAlertCard, {
++      context,
++      alert: {
++        id: "available-update",
++        title: "Update available",
++        facts: ["A newer version is available."],
++        question: "How do I update?",
++        action: { label: "Open update", target: { kind: "update" } },
++      },
++      onDismiss: vi.fn(),
++    }),
++  );
++  try {
++    await overlays.refreshUpdateStatus("background");
++    await waitForSolid(() => expect(overlays.snapshot.updateRun?.runId).toBe(history.runId));
++    for (const entry of ["first", "reopened"]) {
++      card.getByRole("button", { name: "Open update" }).click();
++      const { modal } = await getRenderedModalDialog(document.body);
++      const dialog = within(modal);
++      dialog.queryByRole("button", { name: "Update and restart" })?.click();
++      await waitForSolid(() => expect(modal.textContent, entry).toContain(guidance));
++      expect(modal.querySelector(".update-run-view"), entry).toBeNull();
++      dialog.getByText("Close", { selector: "button" }).click();
++      expect(modal.isConnected).toBe(false);
++      expect(overlays.snapshot.updateRun?.runId).toBe(history.runId);
++      expect(overlays.snapshot.updateRunAcknowledged).toBe(false);
++      expect(
++        request.mock.calls.filter(([method]) => method === "update.run"),
++        entry,
++      ).toHaveLength(1);
++    }
++  } finally {
++    document.body.querySelector("openclaw-modal-dialog")?.dispatchEvent(new Event("modal-cancel"));
++    card.unmount();
++    settings.unmount();
++    overlays.dispose();
++  }
++});
++
++it("does not adopt the first invocation’s accepted run when a second confirmation is a no-op", async () => {
++  const first = createUpdateRunFixture();
++  const request = vi.fn<RequestFn>(async (method) => {
++    if (method === "update.run") {
++      return { runId: first.runId };
++    }
++    return method === "update.runs.get" ? { run: first } : { updateAvailable: UPDATE_AVAILABLE };
++  });
++  const { overlays, runUpdate, settings } = mountUpdateSettings(request);
++  try {
++    await overlays.refreshUpdateStatus("background");
++    flush();
++    settings.getByRole("button", { name: "Update Gateway…" }).click();
++    const { modal } = await getRenderedModalDialog(document.body);
++    await overlays.runUpdate(Symbol("first invocation"));
++    expect(overlays.snapshot.updateRun?.runId).toBe(first.runId);
++
++    findButton("Update and restart").click();
++    expect(runUpdate).toHaveBeenCalledTimes(2);
++    await runUpdate.mock.results[1]!.value;
++    await overlays.refreshUpdateStatus("background");
++    flush();
++    expect(modal.querySelector(".update-run-view")?.getAttribute("data-run-id")).not.toBe(
++      first.runId,
++    );
++    expect(settings.container.querySelector(".update-run-view")?.getAttribute("data-run-id")).toBe(
++      first.runId,
++    );
++    expect(request.mock.calls.filter(([method]) => method === "update.run")).toHaveLength(1);
++  } finally {
++    document.body.querySelector("openclaw-modal-dialog")?.dispatchEvent(new Event("modal-cancel"));
++    settings.unmount();
++    overlays.dispose();
++  }
++});
++
++it("does not report an unknown update outcome when the Gateway disconnects before send", async () => {
++  const drain = createDeferred();
++  const drainConfigWrites = vi.fn(() => drain.promise);
++  const request = vi.fn<RequestFn>(async () => ({ updateAvailable: UPDATE_AVAILABLE }));
++  const { overlays, runUpdate, settings, updateGateway } = mountUpdateSettings(request, {
++    drainConfigWrites,
++  });
++  const unknown = "Couldn’t confirm the update outcome";
++  try {
++    await overlays.refreshUpdateStatus("background");
++    flush();
++    settings.getByRole("button", { name: "Update Gateway…" }).click();
++    const { modal } = await getRenderedModalDialog(document.body);
++    findButton("Update and restart").click();
++    await waitForSolid(() => expect(drainConfigWrites).toHaveBeenCalledOnce());
++    expect(modal.textContent).toContain("Starting update…");
++    updateGateway({ phase: "reconnecting" });
++    drain.resolve();
++    await runUpdate.mock.results[0]!.value;
++    flush();
++    expect(modal.isConnected).toBe(true);
++    expect(modal.textContent).toContain(
++      "The update request was not sent. Check the Gateway status before trying again.",
++    );
++    expect(modal.textContent).not.toContain(unknown);
++    updateGateway({ phase: "connected" });
++    await overlays.refreshUpdateStatus("background");
++    flush();
++    expect(modal.textContent).not.toContain(unknown);
++    expect(settings.container.textContent).not.toContain(unknown);
++    expect(overlays.snapshot.updateRunning).toBe(false);
++    expect(request.mock.calls.filter(([method]) => method === "update.run")).toHaveLength(0);
++  } finally {
++    drain.resolve();
++    await runUpdate.mock.results[0]?.value;
++    document.body.querySelector("openclaw-modal-dialog")?.dispatchEvent(new Event("modal-cancel"));
++    settings.unmount();
++    overlays.dispose();
++  }
++});
++
+ it.each([
+   {
+     name: "keeps host guidance through a delayed status read and retires it on reconnect",
+@@ -481,7 +930,7 @@ it.each([
+       updateSchedule: null,
+       viaNativeApp: false,
+       isCurrentTarget: overlays.captureUpdateTarget(),
+-      startGatewayUpdate: () => void overlays.runUpdate(),
++      startGatewayUpdate: (token) => void overlays.runUpdate(token),
+       watchUpdateProgress: createUpdateProgressWatcher({ gateway, overlays }),
+       onCheckStatus: () => overlays.refreshUpdateStatus(),
+       onReviewUpdate: vi.fn(),
+@@ -839,8 +1288,8 @@ it.each([
+       settled = confirmAndStartUpdateRuntime({
+         isCurrentTarget: overlays.captureUpdateTarget(),
+         ...(entry === "existing" ? { existingRun: run } : {}),
+-        startGatewayUpdate: () => {
+-          operation = overlays.runUpdate();
++        startGatewayUpdate: (token) => {
++          operation = overlays.runUpdate(token);
+         },
+         onCheckStatus: () => (statusOperation = overlays.refreshUpdateStatus()),
+         watchUpdateProgress: createUpdateProgressWatcher({ gateway: harness.gateway, overlays }),
+diff --git a/ui/src/pages/config/updates-actions.test.tsx b/ui/src/pages/config/updates-actions.test.tsx
+index e9d8822ba3575dcf4e3201c4cb04175ea8c636e0..9fa8a47fb8571e747c284a666d0802d482d706fa 100644
+--- a/ui/src/pages/config/updates-actions.test.tsx
++++ b/ui/src/pages/config/updates-actions.test.tsx
+@@ -139,16 +139,23 @@ it("keeps a refused Gateway action separate from a historical failed run", () =>
+   const history = () => container.querySelector(`[data-run-id="${other.runId}"]`);
+   const text = "Gateway refused this request";
+   renderUpdates({
+-    update: { updateRun: other, updateAdmissionFailure: { tone: "danger", retryable: false, text } },
++    update: {
++      updateRun: other,
++      updateAdmissionFailure: { tone: "danger", retryable: false, text },
++    },
+   });
+   expect(row("Update Gateway…").textContent).toContain(text);
+-  expect(history()?.textContent).toContain("Last update run failed (Other operator install failed)");
++  expect(history()?.textContent).toContain(
++    "Last update run failed (Other operator install failed)",
++  );
+   expect(history()?.textContent).not.toContain(text);
+ 
+   const owner = { displayName: "Test desktop app", updateHint: "Update in the app." };
+   renderUpdates({ update: { updateRun: other, updateInstallOwner: owner } });
+   expect(container.textContent).toContain(owner.updateHint);
+-  expect(history()?.textContent).toContain("Last update run failed (Other operator install failed)");
++  expect(history()?.textContent).toContain(
++    "Last update run failed (Other operator install failed)",
++  );
+   expect(history()?.textContent).not.toContain(owner.updateHint);
+ });
+ 
