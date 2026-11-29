@@ -1,0 +1,62 @@
+name: Mac capability probe for 203382
+on:
+  push:
+    branches: [proof/pr-203382-mac-21f533227f48]
+permissions: {}
+jobs:
+  mac-capability:
+    name: Full Xcode and GUI launchd
+    if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.event.created && !github.event.deleted
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - name: Verify full Xcode, Swift and macOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$(uname -m)" = arm64
+          printf 'run=%s attempt=%s control=%s image=%s (%s)\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          sw_vers
+          min_version() { awk -v ver="$1" -v major="$2" -v minor="$3" 'BEGIN {if (split(ver,v,".") < 2 || v[1]!~/^[0-9]+$/ || v[2]!~/^[0-9]+$/) exit 1; exit !(v[1]+0 > major || (v[1]+0 == major && v[2]+0 >= minor))}'; }
+          min_version "$(sw_vers -productVersion)" 26 2
+          for developer in "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
+            [[ "$developer" == *.app/Contents/Developer && -x "$developer/usr/bin/xcodebuild" ]] || continue
+            export DEVELOPER_DIR="$developer"
+            xcode=$(xcodebuild -version) || continue
+            sdk=$(xcrun --sdk macosx --show-sdk-version) || continue
+            swift=$(xcrun swift --version) || continue
+            min_version "$(awk '/^Xcode /{print $2;exit}' <<< "$xcode")" 26 4 || continue
+            min_version "$sdk" 26 2 || continue
+            min_version "$(sed -nE 's/.*Swift version ([0-9]+\.[0-9]+).*/\1/p' <<< "$swift" | head -1)" 6 3 || continue
+            printf 'developer=%s\n%s\nmacOS SDK %s\n%s\n' "$developer" "$xcode" "$sdk" "$swift"
+            exit 0
+          done
+          echo 'No full Xcode with Xcode >=26.4, Swift >=6.3 and macOS SDK >=26.2 was usable.' >&2
+          exit 1
+      - name: Run a one-shot LaunchAgent in the disposable GUI domain
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          domain="gui/$(id -u)"
+          label="org.example.pr203382.probe.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          dir=$(mktemp -d "$RUNNER_TEMP/pr203382.XXXXXXXX")
+          launchctl print "$domain" >/dev/null
+          if launchctl print "$domain/$label" >/dev/null 2>&1; then echo 'Probe label already in use.' >&2; exit 1; fi
+          plist="$dir/probe.plist"
+          plutil -create xml1 "$plist"
+          plutil -insert Label -string "$label" "$plist"
+          plutil -insert ProgramArguments -array "$plist"
+          plutil -insert ProgramArguments.0 -string /usr/bin/touch "$plist"
+          plutil -insert ProgramArguments.1 -string "$dir/ran" "$plist"
+          plutil -insert RunAtLoad -bool true "$plist"
+          launchctl bootstrap "$domain" "$plist"
+          trap 'launchctl bootout "$domain/$label"' EXIT
+          for attempt in {1..20}; do [[ ! -f "$dir/ran" ]] || break; sleep 0.25; done
+          test -f "$dir/ran" || { echo 'LaunchAgent did not run the marker command.' >&2; exit 1; }
+          launchctl bootout "$domain/$label"
+          trap - EXIT
+          if launchctl print "$domain/$label" >/dev/null 2>&1; then echo 'Probe label still registered.' >&2; exit 1; fi
+          echo 'The disposable GUI domain bootstrapped, ran and removed the one-shot LaunchAgent.'
