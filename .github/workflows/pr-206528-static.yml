@@ -1,7 +1,7 @@
 name: Attachment recovery static proof
 on:
   push:
-    branches: [proof/pr-206528-candidate-c4c88fa14e0b-static-v1]
+    branches: [proof/pr-206528-candidate-c4c88fa14e0b-static-v2]
 permissions: {}
 jobs:
   static:
@@ -18,7 +18,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_SHA" = "$WORKFLOW_SHA"
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$GITHUB_REF" = refs/heads/proof/pr-206528-candidate-c4c88fa14e0b-static-v1
+          test "$GITHUB_REF" = refs/heads/proof/pr-206528-candidate-c4c88fa14e0b-static-v2
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
           git init -q --template= "$RUNNER_TEMP/proof-git"
           git -C "$RUNNER_TEMP/proof-git" -c credential.helper= fetch --depth=1 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"

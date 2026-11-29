@@ -15,7 +15,7 @@ parent=0bdf9986dc3ed41336fe47b5811892bd89741416
 tree=c4c88fa14e0b26b97660c074249cd044c69fdc0b
 git init -q --template= "$SOURCE"
 cd "$SOURCE"
-git -c credential.helper= fetch --no-tags --depth=1 https://github.com/deepujain/openclaw.git "$parent"
+git -c credential.helper= fetch --no-tags --depth=2 https://github.com/deepujain/openclaw.git "$parent"
 test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$parent"
 test "$(git rev-parse 'FETCH_HEAD^{tree}')" = 4278142d85f1b45820acd1f7072b10d1cb7e992a
 git checkout -q --detach "$parent"
@@ -24,7 +24,7 @@ test "$(git -C "$BASE" rev-parse HEAD)" = "$parent"
 printf '%s  %s\n' 4fdca3f05df1e209cb73b85e1f60c632527e3c4fd0b1e96f1ccf29845e5c2f14 "$CONTROL/candidate.patch" | sha256sum -c -
 git apply --index "$CONTROL/candidate.patch"
 test "$(git write-tree)" = "$tree"
-git diff --cached --check
+git diff --cached --check >"$SCRATCH/preflight-whitespace.log" 2>&1 || { echo 'staged whitespace preflight failed'; exit 1; }
 export GIT_AUTHOR_DATE='2026-11-29T04:00:00Z' GIT_COMMITTER_DATE='2026-11-29T04:00:00Z'
 proof=$(git -c user.name='Deepak Jain' -c user.email=deepujain@gmail.com commit-tree "$tree" -p "$parent" -m 'test(media): qualify the preserved attachment repair' -m 'Signed-off-by: Deepak Jain <deepujain@gmail.com>')
 git checkout -q --detach "$proof"
