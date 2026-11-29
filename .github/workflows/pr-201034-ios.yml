@@ -1,0 +1,75 @@
+name: iOS Talk mode-switch proof for 201034
+on:
+  push:
+    branches: [proof/pr-201034-ios-ec2a608bc756-d17b40]
+permissions: {}
+jobs:
+  regression:
+    name: Native Talk handoff on iOS Simulator
+    if: github.repository_id == '1175472994' && github.repository == 'deepujain/openclaw' && github.actor_id == '406777' && github.triggering_actor == 'deepujain' && github.run_attempt == '1' && github.event.created && !github.event.deleted && github.event.repository.fork && !github.event.repository.private
+    runs-on: xcode-27
+    timeout-minutes: 115
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify control revision and source pair anonymously
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT/$RUNNER_OS/$(uname -m)" = github-hosted/macOS/arm64
+          test "$GITHUB_SHA" = "$WORKFLOW_SHA"
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${SSH_AUTH_SOCK:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          git init -q --template=
+          git -c credential.helper= fetch -q --no-tags --depth=1 https://github.com/deepujain/openclaw.git "$GITHUB_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          root="$RUNNER_TEMP/pr201034"
+          mkdir -m 700 "$root"; git init -q --template= "$root/source"; cd "$root/source"
+          git -c credential.helper= fetch -q --no-tags --depth=3 https://github.com/openclaw/openclaw.git refs/pull/201034/head
+          test "$(git rev-parse FETCH_HEAD)" = ec2a608bc7564a78d4fa85e4d8eb78ad3ff4c6c9
+          test "$(git rev-parse FETCH_HEAD~2)" = b48c45ff402a317308a02c6bc5c214f3468a7562
+          test "$(git rev-parse 'FETCH_HEAD^{tree}')" = ea29a2e0919d00cc19d9c3142b92442343ccae52
+          test "$(git rev-parse 'FETCH_HEAD~2^{tree}')" = 5ceb162e6bf613272a6abd4186ab62172ef23f1b
+          git checkout -q --detach FETCH_HEAD
+          git log -3 --format='%H %s'
+      - name: Select full Xcode and an available iPhone simulator
+        run: |
+          set -euo pipefail
+          for developer in "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
+            test -x "$developer/usr/bin/xcodebuild" || continue
+            export DEVELOPER_DIR="$developer"
+            version=$(xcodebuild -version | awk '/^Xcode / {print $2}') || continue
+            awk -v v="$version" 'BEGIN{split(v,a,"."); exit !(a[1]+0>27 || (a[1]+0==27 && a[2]+0>=1))}' || continue
+            xcrun --sdk iphonesimulator --show-sdk-version || continue
+            xcrun --sdk watchsimulator --show-sdk-version || continue
+            sim=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devices=json.load(sys.stdin)["devices"]; print(next((d["udid"] for rt in sorted(devices,reverse=True) if ".iOS-" in rt for d in devices[rt] if d.get("isAvailable") and d["name"].startswith("iPhone")),""))') || continue
+            test -n "$sim" || continue
+            echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"; echo "SIM_UDID=$sim" >> "$GITHUB_ENV"
+            xcodebuild -version; echo "iOS Simulator $sim"; exit 0
+          done
+          echo 'No full Xcode 27.1 or later with an available iPhone simulator.' >&2; exit 1
+      - name: Install pinned JavaScript tools outside the source tree
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pr201034"; mkdir node-tools; cd node-tools
+          dist=node-v24.22.1-darwin-arm64; url=https://nodejs.org/dist/v24.22.1
+          curl -fsSL --retry 2 "$url/$dist.tar.gz" -o "$dist.tar.gz"
+          curl -fsSL --retry 2 "$url/SHASUMS256.txt" -o SHASUMS256.txt
+          awk -v file="$dist.tar.gz" '$2==file {print; n++} END{exit n!=1}' SHASUMS256.txt > selected.sha256
+          shasum -a 256 -c selected.sha256; tar -xzf "$dist.tar.gz"
+          export PATH="$PWD/$dist/bin:$PATH"
+          npm install --prefix "$PWD/tools" --ignore-scripts --no-fund --no-audit pnpm@12.15.0
+          export PATH="$PWD/tools/node_modules/.bin:$PATH"
+          test "$(node -v)" = v24.22.1; test "$(pnpm -v)" = 12.15.0
+          printf '%s\n' "$PWD/$dist/bin" "$PWD/tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Compare the base and head using the same regression
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/pr201034/source"
+          marker=$(uuidgen); echo "::stop-commands::$marker"
+          /usr/bin/env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" LANG=en_US.UTF-8 PATH="$PATH" TMPDIR="$TMPDIR" RUNNER_TEMP="$RUNNER_TEMP" CI=true DEVELOPER_DIR="$DEVELOPER_DIR" SIM_UDID="$SIM_UDID" BASE=b48c45ff402a317308a02c6bc5c214f3468a7562 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 /bin/bash "$GITHUB_WORKSPACE/native.sh"
+          echo "::$marker::"
