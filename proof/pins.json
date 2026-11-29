@@ -1,0 +1,10 @@
+{
+  "base": "d68b6d92c96363714e293604937c3714a3336525",
+  "baseTree": "cdfddd4feb995a68ab9ccd276fc7d7a975bd804b",
+  "candidateTree": "170cfaa4a94bebab72d74433438b8504361eb5a6",
+  "testsTree": "01a9565d86f41cf59b0aded29fbf4fea04b612ed",
+  "candidatePatch": "86e09a240527f25bd74ee6d0fd3e4918a579a8b322912eef095155c9cac77c03",
+  "testsPatch": "74566320eb8bfabe180dbf92c55e63cc0f6f1be9900eeaf9233d79846c7f9e38",
+  "release": "06afb10d3272cc9deaf38ca6a3b7b839d5935638",
+  "validatorBlob": "7fd22c704fd0a5fb0197c371c89d6172981bfacc"
+}

@@ -1,10 +1,8 @@
-name: Round two — base ownership, previous regressions, repaired candidate
+name: Settings update refusal proof
 on:
   push:
-    branches: [proof/pr-200910-candidate-fdc68bd61702-r2]
+    branches: [proof/pr-200910-ui-170cfaa4a94b-r1]
 permissions: {}
-env:
-  GIT_NO_LAZY_FETCH: '1'
 jobs:
   proof:
     if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.event.created && !github.event.deleted && github.event.repository.fork && !github.event.repository.private
@@ -13,194 +11,72 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [base, previous, candidate]
+        side: [base, candidate]
+    env:
+      SIDE: ${{ matrix.side }}
+      GIT_NO_LAZY_FETCH: "1"
     steps:
-      - name: Load only the pinned proof harness
-        shell: bash
+      - name: Load the pinned control package without credentials
         env:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
+        shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$GITHUB_REF" = refs/heads/proof/pr-200910-candidate-fdc68bd61702-r2
+          test "$GITHUB_REF" = refs/heads/proof/pr-200910-ui-170cfaa4a94b-r1
           test "$WORKFLOW_SHA" = "$GITHUB_SHA"
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
-          mkdir -m 700 "$RUNNER_TEMP/harness" "$RUNNER_TEMP/work" "$RUNNER_TEMP/result" "$RUNNER_TEMP/verified"
-          cd "$RUNNER_TEMP/harness"
-          git init -q --template=
+          mkdir -m 700 "$RUNNER_TEMP"/{harness,work,result,verified}
+          cd "$RUNNER_TEMP/harness"; git init -q --template=
           git -c credential.helper= fetch -q --depth=2 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git cat-file -p FETCH_HEAD | sed -n '/^$/q;s/^parent //p')" = 2a5a17eadd74205b2ac07416d188ed5c66ffb099
-          test "$(git rev-parse 'FETCH_HEAD^1^{tree}')" = 753828397648c25dc9ae4004be57fb44612ea663
+          test "$(git show -s --format=%P FETCH_HEAD)" = 25803da743ad2755c82a298588c7f8bedc058b46
           git restore --source=FETCH_HEAD --worktree -- proof
-          printf '%s  proof/round2.json\n' db4c947068228364a25afadd991682f047d3f3bc7a017002f6d4161fade8bc65 | sha256sum --check --strict -
-          jq -e '.state == "ready" and (.sourceTree | test("^[0-9a-f]{40}$"))' proof/round2.json >/dev/null
-          digest=$(jq -er '.deltaSha256 | select(test("^[0-9a-f]{64}$"))' proof/round2.json)
-          printf '%s  proof/round2.patch\n' "$digest" | sha256sum --check --strict -
-          printf '%s  %s\n' 9b2cc4bfea2f2a9e00716a9741d6bfc70f4bbea0e1382af107e85feb5c96b7be proof/source.patch 59f26c69246db4bb8dd5ed394262ef87640c618f48b5f4190a041836dc7d775f proof/regression.patch | sha256sum -c -
-          docker build -t settings-proof - < proof/Dockerfile
-      - name: Install dependencies on the pristine upstream base (no candidate code or credentials)
+          cd proof
+          test "$(sha256sum pins.json | cut -d" " -f1)" = da6b7eecbb3a3441368a891ebd78b963fb88ff40dff2430514b7a0eae8727202
+          test "$(git hash-object Dockerfile)" = 90456990924cd5604b69d9c05599599f656ade12
+          test "$(git hash-object released.mjs)" = 7fd22c704fd0a5fb0197c371c89d6172981bfacc
+          test "$(sha256sum candidate.patch | cut -d" " -f1)" = "$(jq -r .candidatePatch pins.json)"
+          test "$(sha256sum tests-only.patch | cut -d" " -f1)" = "$(jq -r .testsPatch pins.json)"
+          docker build -t settings-proof - < Dockerfile
+      - name: Install dependencies from pristine upstream only
         shell: bash
         run: |
           set -euo pipefail
-          marker=$(cat /proc/sys/kernel/random/uuid)
-          printf '::stop-commands::%s\n' "$marker"
-          trap 'printf "::%s::\n" "$marker"' EXIT
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
           docker run --rm --init --cap-drop ALL --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" --workdir /work \
-            --mount "type=bind,src=$RUNNER_TEMP/harness/proof,dst=/proof,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/work,dst=/work" \
+            -v "$RUNNER_TEMP/harness/proof:/proof:ro" -v "$RUNNER_TEMP/work:/work" \
             settings-proof bash /proof/validate.sh setup
-      - name: Test the pinned revision without credentials or external network
+      - name: Exercise the exact tree without network or credentials
         shell: bash
-        env:
-          SIDE: ${{ matrix.side }}
         run: |
           set -euo pipefail
-          marker=$(cat /proc/sys/kernel/random/uuid)
-          printf '::stop-commands::%s\n' "$marker"
-          trap 'printf "::%s::\n" "$marker"' EXIT
-          docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g \
-            --user "$(id -u):$(id -g)" --workdir /work \
-            --mount "type=bind,src=$RUNNER_TEMP/harness/proof,dst=/proof,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/work,dst=/work" \
-            --mount "type=bind,src=$RUNNER_TEMP/result,dst=/result" \
-            --env HOME=/work/home --env CI=true --env NO_COLOR=1 --env GIT_TERMINAL_PROMPT=0 \
-            settings-proof bash /proof/validate.sh "$SIDE"
-      - name: Collect exact-case receipt
-        if: matrix.side != 'base'
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
+            --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
+            -v "$RUNNER_TEMP/work:/work" -v "$RUNNER_TEMP/result:/result" --env HOME=/work/home
+            --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
+          docker run "${opts[@]}" settings-proof bash /proof/validate.sh "$SIDE"
+          tree=$(jq -er ".${SIDE}Tree" "$RUNNER_TEMP/harness/proof/pins.json")
+          docker run "${opts[@]}" --env CHROMIUM_PATH=/usr/bin/chromium --env PROOF_CHROMIUM_NO_SANDBOX=1 settings-proof \
+            node /proof/built-settings-proof.mjs "$SIDE" /work/source /result "$tree"
+      - name: Check the screenshot before upload
         shell: bash
-        env:
-          SIDE: ${{ matrix.side }}
-        run: |
-          set -euo pipefail
-          mkdir -m 700 "$RUNNER_TEMP/round2"
-          cd "$RUNNER_TEMP/result"
-          name="round2-$SIDE.json"
-          test -f "$name" && test ! -L "$name" && test "$(stat -c '%h' "$name")" = 1 || exit 1
-          size=$(stat -c '%s' "$name"); (( size > 0 && size < 32000000 )) || exit 1
-          cp -- "$name" "$RUNNER_TEMP/round2/$name"
-      - name: Upload exact-case receipt
-        if: matrix.side != 'base'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: r2-cases-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.side }}
-          path: ${{ runner.temp }}/round2/
-          if-no-files-found: error
-          retention-days: 5
-      - name: Keep each side's export scan separate from the browser result
-        id: copy_scan
-        if: ${{ !cancelled() && matrix.side != 'previous' }}
-        shell: bash
-        env:
-          SIDE: ${{ matrix.side }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/result"
-          target="$RUNNER_TEMP/scan"
-          mkdir -m 700 "$target"
-          for name in "exports-$SIDE.json" "exports-$SIDE.exit" "exports-$SIDE.stderr"; do
-            test -f "$name" && test ! -L "$name" && test "$(stat -c '%h' "$name")" = 1 || exit 1
-            size=$(stat -c '%s' "$name"); (( size < 32000000 )) || exit 1
-            cp -- "$name" "$target/$name"
-          done
-          test -s "$target/exports-$SIDE.json"
-          grep -Eq '^[0-9]{1,3}$' "$target/exports-$SIDE.exit"
-      - name: Upload export scan evidence
-        if: ${{ !cancelled() && steps.copy_scan.outcome == 'success' }}
+          image="settings-$SIDE.png"
+          test -f "$image" && test ! -L "$image" && test "$(stat -c %h "$image")" = 1 || exit 1
+          size=$(stat -c %s "$image"); (( size > 0 && size < 32000000 ))
+          test "$(od -An -N8 -tx1 "$image" | tr -d " \n")" = 89504e470d0a1a0a
+          cp -- "$image" "$RUNNER_TEMP/verified/$image"
+      - name: Retain the exact-tree screenshot
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r2-exports-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.side }}
-          path: ${{ runner.temp }}/scan/
-          if-no-files-found: error
-          retention-days: 5
-      - name: Verify the generated validator against the tested tree
-        if: matrix.side == 'candidate'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -m 700 "$RUNNER_TEMP/validator"
-          cd "$RUNNER_TEMP/result"
-          for name in predicates.js SHA256SUMS tree.txt; do
-            test -f "$name" && test ! -L "$name" && test "$(stat -c '%h' "$name")" = 1 || exit 1
-            size=$(stat -c '%s' "$name"); (( size > 0 && size < 32000000 )) || exit 1
-            cp -- "$name" "$RUNNER_TEMP/validator/$name"
-          done
-          cd "$RUNNER_TEMP/validator"
-          test "$(wc -c < SHA256SUMS)" -eq 80
-          LC_ALL=C grep -Ex '[0-9a-f]{64}  predicates\.js' SHA256SUMS
-          sha256sum -c SHA256SUMS
-          base=a736683d51e0b676d3c91a4684cb301ec944daaf
-          head=3ed438342fed2b095ad605a6bf27346f21734106
-          source=$(jq -er '.sourceTree | select(test("^[0-9a-f]{40}$"))' "$RUNNER_TEMP/harness/proof/round2.json")
-          validator=packages/gateway-protocol/src/compiled/protocol.generated/predicates.js
-          git init -q "$RUNNER_TEMP/reconstruct"
-          cd "$RUNNER_TEMP/reconstruct"
-          git fetch -q --no-tags --depth=1 https://github.com/openclaw/openclaw.git "$base"
-          test "$(git rev-parse FETCH_HEAD)" = "$base"
-          git read-tree "$base"
-          git apply --cached "$RUNNER_TEMP/harness/proof/source.patch"
-          test "$(git write-tree)" = d008156d82444fc2ff61011e8da83d5451c2a942
-          git apply --cached "$RUNNER_TEMP/harness/proof/round2.patch"
-          test "$(git write-tree)" = "$source"
-          blob=$(git hash-object -w "$RUNNER_TEMP/validator/predicates.js")
-          test "$blob" != "$(git rev-parse "$base:$validator")"
-          git update-index --cacheinfo "100644,$blob,$validator"
-          tree=$(git write-tree)
-          printf '%s\n' "base=$base" "head=$head" "source_tree=$source" "tree=$tree" "blob=$blob" | cmp - "$RUNNER_TEMP/validator/tree.txt"
-      - name: Save the tested validator before the browser check
-        if: matrix.side == 'candidate'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: r2-validator-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/validator/
-          retention-days: 5
-          if-no-files-found: error
-      - name: Open built Settings against the loopback Gateway
-        if: matrix.side != 'previous'
-        shell: bash
-        env:
-          SIDE: ${{ matrix.side }}
-        run: |
-          set -euo pipefail
-          tree=bbca094028648c23a273c69ee16ad2af60e4bede
-          if [[ "$SIDE" == candidate ]]; then
-            tree=$(sed -n 's/^tree=//p' "$RUNNER_TEMP/validator/tree.txt")
-          fi
-          [[ $tree =~ ^[0-9a-f]{40}$ ]]
-          marker=$(cat /proc/sys/kernel/random/uuid)
-          printf '::stop-commands::%s\n' "$marker"
-          trap 'printf "::%s::\n" "$marker"' EXIT
-          docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g \
-            --user "$(id -u):$(id -g)" --workdir /work/source \
-            --mount "type=bind,src=$RUNNER_TEMP/harness/proof,dst=/proof,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/work,dst=/work" \
-            --mount "type=bind,src=$RUNNER_TEMP/result,dst=/result" \
-            --env HOME=/work/home --env CI=true --env GIT_NO_LAZY_FETCH=1 --env CHROMIUM_PATH=/usr/bin/chromium --env PROOF_CHROMIUM_NO_SANDBOX=1 \
-            settings-proof node /proof/built-settings-proof.mjs "$SIDE" /work/source /result "$tree"
-      - name: Check artifact files before upload
-        if: matrix.side != 'previous'
-        shell: bash
-        env:
-          SIDE: ${{ matrix.side }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/result"
-          names=("settings-$SIDE.png")
-          for name in "${names[@]}"; do
-            test -f "$name" && test ! -L "$name" && test "$(stat -c '%h' "$name")" = 1 || exit 1
-            size=$(stat -c '%s' "$name"); (( size > 0 && size < 32000000 )) || exit 1
-            cp -- "$name" "$RUNNER_TEMP/verified/$name"
-          done
-          cd "$RUNNER_TEMP/verified"
-          for image in "settings-$SIDE.png"; do
-            test "$(od -An -N8 -tx1 "$image" | tr -d ' \n')" = 89504e470d0a1a0a
-          done
-      - name: Save the validated evidence
-        if: matrix.side != 'previous'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: r2-settings-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.side }}
+          name: settings-${{ matrix.side }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/verified/
-          retention-days: 5
           if-no-files-found: error
+          retention-days: 5

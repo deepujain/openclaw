@@ -1,0 +1,735 @@
+diff --git a/ui/src/api/gateway-connect-errors.ts b/ui/src/api/gateway-connect-errors.ts
+index 9647f2547036f3c3f7a96f06e377af0daf842d57..a70af79691a5ad6fccd7e99fe4b3eb01d1f70e72 100644
+--- a/ui/src/api/gateway-connect-errors.ts
++++ b/ui/src/api/gateway-connect-errors.ts
+@@ -26,6 +26,8 @@ export type GatewayBrowserCloseInfo = {
+ };
+ 
+ export class GatewayRequestError extends GatewayProtocolRequestError {
++  readonly explicitlyNonRetryable: boolean;
++
+   constructor(error: ErrorShape) {
+     const details = enrichProtocolMismatchDetails(error.message, error.details);
+     super({
+@@ -34,6 +36,7 @@ export class GatewayRequestError extends GatewayProtocolRequestError {
+       message: formatConnectErrorMessage({ message: error.message, details }),
+     });
+     this.name = "GatewayRequestError";
++    this.explicitlyNonRetryable = error.retryable === false;
+   }
+ }
+ 
+diff --git a/ui/src/app/overlays-types.ts b/ui/src/app/overlays-types.ts
+index 9c240f3ce02b8460b4cbe2da23a628a209d3b17b..caa0c7a61449b942bda8e8ddcf6de76432826c38 100644
+--- a/ui/src/app/overlays-types.ts
++++ b/ui/src/app/overlays-types.ts
+@@ -1,4 +1,5 @@
+ import type { SessionApprovalEvent } from "../../../packages/gateway-protocol/src/index.js";
++import type { InstallOwner } from "../../../src/infra/install-owner.js";
+ import type { UpdateRunRecord } from "../../../src/infra/update-run-record.js";
+ import type { GatewayBrowserClient } from "../api/gateway.ts";
+ import type { UpdateAvailable, UpdateScheduleState } from "../api/types.ts";
+@@ -17,6 +18,7 @@ export type UpdateFailureReportNotice = {
+ };
+ 
+ export type ApplicationUpdateOverlaySnapshot = {
++  updateInstallOwner?: Pick<InstallOwner, "displayName" | "updateHint"> | null;
+   updateAvailable: UpdateAvailable | null;
+   updateSchedule: UpdateScheduleState | null;
+   heldUpdateCampaignId: string | null;
+diff --git a/ui/src/app/overlays-update-triage.test.ts b/ui/src/app/overlays-update-triage.test.ts
+index 429b28954cbb26ff9cecca4ea82da83e17818e67..f061b8bf5a2acb4c6602dbe02f9f1d51aee71bb5 100644
+--- a/ui/src/app/overlays-update-triage.test.ts
++++ b/ui/src/app/overlays-update-triage.test.ts
+@@ -1,5 +1,6 @@
+ // @vitest-environment node
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { retainGatewayResponsePayload } from "../../../packages/gateway-client/src/protocol-request.js";
+ import { GatewayRequestError } from "../api/gateway-connect-errors.ts";
+ import { createStorageMock } from "../test-helpers/storage.ts";
+ import { createUpdateRunFixture as updateRunFixture } from "../test-helpers/update-run.ts";
+@@ -193,30 +194,82 @@ it("does not turn failed status or hold requests into a failed update", async ()
+   await overlays.holdUpdate();
+   expect(onUpdateFailure).not.toHaveBeenCalled();
+ });
+-it("preserves the sent rejection Invalid update request parameters over historical success", async () => {
+-  const failure = { code: "INVALID_REQUEST", message: "Invalid update request parameters" };
+-  const previous = updateRunFixture({
+-    status: "succeeded",
+-    phase: "finished",
+-    finishedAtMs: 3_000,
+-  });
+-  const request = vi.fn<RequestFn>(async (method, _params, options) => {
+-    if (method === "update.run") {
+-      options?.onSent?.("update-run-request");
+-      throw new GatewayRequestError(failure);
+-    }
+-    return method === "update.status" ? { lastRun: previous } : {};
+-  });
+-  const { overlays, expectState } = runTest(request);
+-  await flushMicrotasks();
+-  expect(overlays.snapshot.updateRun).toEqual(previous);
+-  await overlays.runUpdate();
+-  expectState({
+-    updateStatusBanner: { text: expect.stringContaining(failure.message) },
+-    updateRun: null,
+-    updateRunning: false,
+-  });
+-});
++
++const hostDetails = {
++  reason: "host-owned-install",
++  installOwner: {
++    schemaVersion: 1,
++    owner: "desktop-app",
++    displayName: "Test desktop app",
++    updateHint: "Check for updates in the desktop app.",
++  },
++};
++it.each([
++  { label: "invalid request", code: "INVALID_REQUEST", details: undefined, retryable: undefined },
++  { label: "retryable host refusal", code: "UNAVAILABLE", details: hostDetails, retryable: true },
++  {
++    label: "unsupported owner version",
++    code: "UNAVAILABLE",
++    details: { ...hostDetails, installOwner: { ...hostDetails.installOwner, schemaVersion: 2 } },
++    retryable: false,
++  },
++  {
++    label: "unspecified retryability",
++    code: "UNAVAILABLE",
++    details: hostDetails,
++    retryable: undefined,
++  },
++  {
++    label: "malformed host guidance",
++    code: "UNAVAILABLE",
++    details: { ...hostDetails, installOwner: { ...hostDetails.installOwner, updateHint: "  " } },
++    retryable: false,
++  },
++])(
++  "keeps the correlated $label visible over historical success",
++  async ({ code, details, retryable }) => {
++    const previous = updateRunFixture({
++      status: "succeeded",
++      phase: "finished",
++      finishedAtMs: 3_000,
++    });
++    const message = "Invalid update request parameters";
++    const status = Promise.withResolvers<void>();
++    const request = vi.fn<RequestFn>(async (method, params, options) => {
++      if (method === "update.run") {
++        options?.onSent?.("update-run-request");
++        const refusal = new GatewayRequestError({
++          code,
++          message,
++          details,
++          ...(retryable === undefined ? {} : { retryable }),
++        });
++        retainGatewayResponsePayload(refusal, undefined);
++        throw refusal;
++      }
++      if (method === "update.status" && (params as { refreshCheckout?: boolean }).refreshCheckout) {
++        await status.promise;
++      }
++      return method === "update.status" ? { lastRun: previous } : {};
++    });
++    const { overlays, expectState } = runTest(request);
++    await flushMicrotasks();
++    expect(overlays.snapshot.updateRun).toEqual(previous);
++    const lateStatus = overlays.refreshUpdateStatus();
++    await overlays.runUpdate();
++    status.resolve();
++    await lateStatus;
++    expectState({
++      updateStatusBanner: { text: expect.stringContaining(message) },
++      updateRun: null,
++      updateRunning: false,
++    });
++    expect(overlays.snapshot.updateInstallOwner ?? null).toBeNull();
++    expect(overlays.snapshot.updateStatusBanner?.retryable === false).toBe(retryable === false);
++    await overlays.runUpdate();
++    expect(request.mock.calls.filter(([method]) => method === "update.run")).toHaveLength(2);
++  },
++);
+ 
+ it("admits each explicit click once when session storage is available", async () => {
+   const { overlays, onUpdateFailure } = triageTest(async () => ({ lastRun: FAILURE }));
+diff --git a/ui/src/app/overlays-updates.ts b/ui/src/app/overlays-updates.ts
+index a5ab86321ff138c1a489bf7471a53d600414ee6a..cfa37cfc29777c04caf5b91d0d87c4052745fc2f 100644
+--- a/ui/src/app/overlays-updates.ts
++++ b/ui/src/app/overlays-updates.ts
+@@ -51,6 +51,33 @@ export type ApplicationUpdateOverlayHooks = {
+ type UpdateHistory = { kind: "unknown" } | { kind: "known"; runId: string | null };
+ type UpdateAdmissionAttempt = { history: UpdateHistory; requestSent: boolean };
+ 
++function readRefusingInstallOwner(error: GatewayRequestError) {
++  const details = error.details;
++  if (
++    error.code !== "UNAVAILABLE" ||
++    !isRecord(details) ||
++    details.reason !== "host-owned-install"
++  ) {
++    return null;
++  }
++  const owner = details.installOwner;
++  if (
++    !isRecord(owner) ||
++    owner.schemaVersion !== 1 ||
++    (owner.owner !== "macos-app" &&
++      owner.owner !== "desktop-app" &&
++      owner.owner !== "container-image" &&
++      owner.owner !== "immutable-deployer") ||
++    typeof owner.displayName !== "string" ||
++    !owner.displayName.trim() ||
++    typeof owner.updateHint !== "string" ||
++    !owner.updateHint.trim()
++  ) {
++    return null;
++  }
++  return { displayName: owner.displayName.trim(), updateHint: owner.updateHint.trim() };
++}
++
+ export function createApplicationUpdateOverlays(
+   gateway: ApplicationGateway,
+   onChange: () => void,
+@@ -222,11 +249,16 @@ export function createApplicationUpdateOverlays(
+     }
+   }
+ 
+-  const publishError = (error: unknown, source?: "read") => {
++  const publishError = (error: unknown, source?: "read" | "admission") => {
+     snapshot = {
+       ...snapshot,
+       updateStatusBanner: {
+-        ...(source ? { source } : {}),
++        ...(source === "read" ? { source } : {}),
++        ...(source === "admission" &&
++        error instanceof GatewayRequestError &&
++        error.explicitlyNonRetryable
++          ? { retryable: false as const }
++          : {}),
+         tone: "danger",
+         text: t("updates.error", { error: formatUiError(error) }),
+       },
+@@ -422,6 +454,7 @@ export function createApplicationUpdateOverlays(
+       setCurrentFailure(null);
+       snapshot = {
+         ...snapshot,
++        updateInstallOwner: null,
+         updateRun: null,
+         updateRunAcknowledged: false,
+         updateStatusRefreshing: false,
+@@ -444,7 +477,12 @@ export function createApplicationUpdateOverlays(
+     connectedSource = nextConnectedSource;
+     if (connectedSourceChanged) {
+       updateFailureReporter.invalidate();
+-      snapshot = { ...snapshot, updateFailureReportBusy: false, updateStatusRefreshing: false };
++      snapshot = {
++        ...snapshot,
++        updateInstallOwner: null,
++        updateFailureReportBusy: false,
++        updateStatusRefreshing: false,
++      };
+       if (
+         updateAttempt?.requestSent &&
+         !runId &&
+@@ -570,6 +608,7 @@ export function createApplicationUpdateOverlays(
+       if (
+         !client ||
+         !isCurrentClient(client) ||
++        snapshot.updateInstallOwner ||
+         snapshot.updateRunning ||
+         snapshot.updateReconciliationPending
+       ) {
+@@ -634,7 +673,17 @@ export function createApplicationUpdateOverlays(
+         }
+       } catch (error) {
+         if (isCurrent()) {
+-          publishError(error);
++          const owner =
++            error instanceof GatewayRequestError && error.explicitlyNonRetryable
++              ? readRefusingInstallOwner(error)
++              : null;
++          if (owner) {
++            attempt.requestSent = false;
++            snapshot = { ...snapshot, updateInstallOwner: owner };
++            publish();
++          } else {
++            publishError(error, "admission");
++          }
+           // A correlated rejection is the outcome of this request. Only transport
+           // loss after send needs discovery; retained history cannot replace a refusal.
+           if (attempt.requestSent && !(error instanceof GatewayRequestError)) {
+diff --git a/ui/src/app/update-confirmation.runtime.test.ts b/ui/src/app/update-confirmation.runtime.test.ts
+index 3d620b561faf89c8212df2303f19a1378ae8272a..78c564c8e6b2cfcedf3910f425f9e125371aad6e 100644
+--- a/ui/src/app/update-confirmation.runtime.test.ts
++++ b/ui/src/app/update-confirmation.runtime.test.ts
+@@ -1,7 +1,9 @@
+ /* @vitest-environment jsdom */
+ 
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { retainGatewayResponsePayload } from "../../../packages/gateway-client/src/protocol-request.js";
+ import { createDeferred } from "../../../test/helpers/promise.js";
++import { GatewayRequestError } from "../api/gateway-connect-errors.ts";
+ import type { UpdateAvailable, UpdateScheduleState } from "../api/types.ts";
+ import { findButton } from "../test-helpers/dom-probe.ts";
+ import { getRenderedModalDialog, installDialogPolyfill } from "../test-helpers/modal-dialog.ts";
+@@ -408,13 +410,96 @@ it("shows a simple starting state until the progress report arrives", async () =
+   }
+ });
+ 
++it("keeps host guidance through a delayed status read and retires it on reconnect", async () => {
++  const installOwner = {
++    schemaVersion: 1,
++    owner: "container-image",
++    displayName: "Test container",
++    updateHint: "Pull the replacement image and redeploy the container.",
++  };
++  const discovery = createDeferred<void>();
++  const previous = createUpdateRunFixture({
++    status: "succeeded",
++    phase: "finished",
++    finishedAtMs: 3_000,
++  });
++  const request = vi.fn<RequestFn>(async (method, params, options) => {
++    if (method === "update.run") {
++      options?.onSent?.("update-run-request");
++      const refusal = new GatewayRequestError({
++        code: "UNAVAILABLE",
++        message: "Gateway update refused",
++        retryable: false,
++        details: { reason: "host-owned-install", installOwner },
++      });
++      retainGatewayResponsePayload(refusal, undefined);
++      throw refusal;
++    }
++    if (method === "update.status") {
++      if ((params as { refreshCheckout?: boolean }).refreshCheckout) {
++        await discovery.promise;
++      }
++      return { lastRun: previous };
++    }
++    return {};
++  });
++  const { gateway, update } = updateRunHarness(request);
++  const overlays = createApplicationOverlays(gateway);
++  const runRequests = () => request.mock.calls.filter(([method]) => method === "update.run");
++  try {
++    await waitForSolid(() => expect(overlays.snapshot.updateRun).toEqual(previous));
++    const settled = confirmAndStartUpdateRuntime({
++      updateAvailable: UPDATE_AVAILABLE,
++      updateSchedule: null,
++      viaNativeApp: false,
++      isCurrentTarget: overlays.captureUpdateTarget(),
++      startGatewayUpdate: () => void overlays.runUpdate(),
++      watchUpdateProgress: createUpdateProgressWatcher({ gateway, overlays }),
++      onCheckStatus: () => overlays.refreshUpdateStatus(),
++      onReviewUpdate: vi.fn(),
++    });
++    const { modal } = await getRenderedModalDialog(document.body);
++    const refresh = overlays.refreshUpdateStatus();
++    findButton("Update and restart").click();
++    await waitForSolid(() => expect(modal.textContent).toContain(installOwner.updateHint));
++    discovery.resolve();
++    await refresh;
++    flush();
++    expect(modal.textContent).toContain(installOwner.updateHint);
++    expect(modal.querySelector("openclaw-update-run-view")).toBeNull();
++    const actions = [...modal.querySelectorAll("button")].map((button) =>
++      button.textContent?.trim(),
++    );
++    expect(actions).toContain("Close");
++    expect(actions).not.toContain("Retry update");
++    expect(actions).not.toContain("Review update");
++    await overlays.runUpdate();
++    expect(runRequests()).toHaveLength(1);
++
++    update({ phase: "reconnecting" });
++    update({ phase: "connected" });
++    await waitForSolid(() => expect(modal.isConnected).toBe(false));
++    await settled;
++    await overlays.runUpdate();
++    expect(runRequests()).toHaveLength(2);
++  } finally {
++    discovery.resolve();
++    overlays.dispose();
++  }
++});
++
+ it.each([
+   {
+     action: "Close",
+     failure: "The update failed at install: ENOSPC: no space left on device, write.",
++    retryable: true,
+   },
+-  { action: "Review update", failure: "Read the recorded cause before retrying." },
+-])("keeps install failures visible until $action", async ({ action, failure }) => {
++  {
++    action: "Review update",
++    failure: "This installation cannot update in place.",
++    retryable: false,
++  },
++])("keeps install failures visible until $action", async ({ action, failure, retryable }) => {
+   const stream = createProgressStream();
+   const onReviewUpdate = vi.fn();
+   const { settled, startGatewayUpdate } = startUpdate({
+@@ -436,11 +521,16 @@ it.each([
+   expect(modal.textContent).not.toContain("openclaw triage");
+   expect(document.body.querySelector("openclaw-modal-dialog")).not.toBeNull();
+ 
+-  await stream.push({ failure });
++  await stream.push({ failure, retryable });
+   expect(modal.textContent).toContain(failure);
++  const retry = [...modal.querySelectorAll("button:enabled")].some(
++    (button) => button.textContent?.trim() === "Retry update",
++  );
++  expect(retry).toBe(retryable);
+   if (action === "Review update") {
+     await stream.push({
+       failure,
++      retryable,
+       readError: "Couldn’t check for updates. timeout",
+     });
+     expect(modal.textContent).toContain(failure);
+diff --git a/ui/src/app/update-confirmation.runtime.tsx b/ui/src/app/update-confirmation.runtime.tsx
+index 357df1873fa26f7a9a0316fdb9c1c52d37d448f4..1000d906f066a77b6f1f487a623662e1f2b66175 100644
+--- a/ui/src/app/update-confirmation.runtime.tsx
++++ b/ui/src/app/update-confirmation.runtime.tsx
+@@ -32,7 +32,8 @@ const UPDATE_DIALOG_OPEN_CLASS = "update-dialog-open";
+ type DialogPhase =
+   | { kind: "confirm" | "working" }
+   | { kind: "run"; run: UpdateRunRecord }
+-  | { kind: "failed"; message: string };
++  | { kind: "managed"; message: string }
++  | { kind: "failed"; message: string; retryable?: boolean };
+ 
+ type StatusRead = { promise: Promise<"idle" | "success"> } | { error: string };
+ 
+@@ -123,7 +124,7 @@ export async function confirmAndStartUpdateRuntime(
+       listener: (progress: UpdateProgress) => void,
+     ) => {
+       const stop = watch((progress) => {
+-        if (settled) {
++        if (settled || !retainTarget()) {
+           return;
+         }
+         latestProgress = progress;
+@@ -165,7 +166,7 @@ export async function confirmAndStartUpdateRuntime(
+       const run = current.kind === "run" ? current.run : null;
+       const readError = current.kind === "run" ? latestProgress?.readError : null;
+       const working = current.kind === "working" || run?.status === "running";
+-      const finished = run !== null && run.status !== "running";
++      const finished = current.kind === "managed" || (run !== null && run.status !== "running");
+       const failed = current.kind === "failed" || (run !== null && isReportableUpdateRun(run));
+       const showRecovery =
+         failed || Boolean(readError) || (current.kind !== "confirm" && statusRead !== null);
+@@ -173,7 +174,7 @@ export async function confirmAndStartUpdateRuntime(
+       const body =
+         current.kind === "run"
+           ? (readError ?? "")
+-          : current.kind === "failed"
++          : current.kind === "failed" || current.kind === "managed"
+             ? current.message
+             : current.kind === "working"
+               ? t(disconnected ? "updates.dialog.reconnecting" : "updates.dialog.starting")
+@@ -185,6 +186,10 @@ export async function confirmAndStartUpdateRuntime(
+         working,
+         finished,
+         failed,
++        canRetry:
++          failed &&
++          !(current.kind === "failed" && current.retryable === false) &&
++          !latestProgress?.installOwner,
+         statusRead,
+         readError,
+         showRecovery,
+@@ -358,7 +363,7 @@ export async function confirmAndStartUpdateRuntime(
+                       )}
+                     </button>
+                   </Show>
+-                  <Show when={view.failed}>
++                  <Show when={view.canRetry}>
+                     <button
+                       type="button"
+                       class="btn primary"
+@@ -543,18 +548,31 @@ export async function confirmAndStartUpdateRuntime(
+         if (phase.kind === "confirm") {
+           return;
+         }
++        if (phase.kind === "managed" && !progress.installOwner) {
++          close();
++          return;
++        }
+         if (progress.run && (!staleFailure || progress.run.status === "running")) {
+           sawBusy = true;
+           phase = { kind: "run", run: progress.run };
+           draw();
+           return;
+         }
++        if (progress.installOwner && !progress.failure) {
++          const { updateHint } = progress.installOwner;
++          phase = {
++            kind: "managed",
++            message: progress.readError ? `${updateHint}\n${progress.readError}` : updateHint,
++          };
++          draw();
++          return;
++        }
+         const failure =
+           progress.failure && progress.readError
+             ? `${progress.failure}\n${progress.readError}`
+             : (progress.failure ?? progress.readError);
+         if (failure && !staleFailure) {
+-          phase = { kind: "failed", message: failure };
++          phase = { kind: "failed", message: failure, retryable: progress.retryable };
+           draw();
+           return;
+         }
+diff --git a/ui/src/app/update-confirmation.ts b/ui/src/app/update-confirmation.ts
+index f2f414c8c01ec3f34c97b8e4b9050f4b5732b702..162cb38b512a61d24a8bb4379b586e0dc76925d9 100644
+--- a/ui/src/app/update-confirmation.ts
++++ b/ui/src/app/update-confirmation.ts
+@@ -5,6 +5,7 @@
+ // operator has not opened.
+ import type { UpdateRunRecord } from "../../../src/infra/update-run-record.ts";
+ import type { UpdateAvailable, UpdateScheduleState } from "../api/types.ts";
++import type { ApplicationUpdateOverlaySnapshot } from "./overlays-types.ts";
+ 
+ /** The live server-owned run and request state shown by the update dialog. */
+ export type UpdateProgress = {
+@@ -14,6 +15,8 @@ export type UpdateProgress = {
+   connected: boolean;
+   /** Set once the update produced a definitive failure. */
+   failure: string | null;
++  retryable?: boolean;
++  installOwner?: ApplicationUpdateOverlaySnapshot["updateInstallOwner"];
+   /** Reading fresh progress failed; the retained run remains authoritative. */
+   readError?: string | null;
+ };
+@@ -29,7 +32,13 @@ export function createUpdateProgressWatcher(context: {
+       updateRun: UpdateRunRecord | null;
+       updateRunning: boolean;
+       updateReconciliationPending: boolean;
+-      updateStatusBanner: { tone: string; text: string; source?: "read" } | null;
++      updateStatusBanner: {
++        tone: string;
++        text: string;
++        source?: "read";
++        retryable?: boolean;
++      } | null;
++      updateInstallOwner?: ApplicationUpdateOverlaySnapshot["updateInstallOwner"];
+       updateStatusCheckBanner: { text: string } | null;
+     };
+     subscribe: (listener: () => void) => () => void;
+@@ -44,6 +53,8 @@ export function createUpdateProgressWatcher(context: {
+         busy: update.updateRunning || update.updateReconciliationPending,
+         connected: context.gateway.snapshot.phase === "connected",
+         failure: banner && banner.tone !== "info" && banner.source !== "read" ? banner.text : null,
++        ...(banner?.retryable === false ? { retryable: false } : {}),
++        ...(update.updateInstallOwner ? { installOwner: update.updateInstallOwner } : {}),
+         readError:
+           update.updateStatusCheckBanner?.text ?? (banner?.source === "read" ? banner.text : null),
+       });
+diff --git a/ui/src/app/update-overlay-helpers.ts b/ui/src/app/update-overlay-helpers.ts
+index 73302d863889ac40db8899834ed0a4926a86aea1..8c3c71c0101bc91e5b2f802f4fec6d30fdd17254 100644
+--- a/ui/src/app/update-overlay-helpers.ts
++++ b/ui/src/app/update-overlay-helpers.ts
+@@ -13,6 +13,7 @@ import { formatUiError, formatUiExternalText } from "../lib/format-error.ts";
+ import { resolveHeldUpdateCampaignId } from "./update-schedule-projection.ts";
+ 
+ export type ApplicationStatusBanner = {
++  retryable?: false;
+   source?: "read";
+   tone: "danger" | "warn" | "info";
+   text: string;
+diff --git a/ui/src/i18n/locales/en-settings.ts b/ui/src/i18n/locales/en-settings.ts
+index 12e47427b32d04be7dc778fa37606068de2830ff..9fe854b4eef3467b485239725ead6f771c266afe 100644
+--- a/ui/src/i18n/locales/en-settings.ts
++++ b/ui/src/i18n/locales/en-settings.ts
+@@ -1467,6 +1467,7 @@ const enSettings = {
+       available: "Update available {target}",
+       upToDate: "Up to date",
+       statusUnavailable: "Update status unavailable",
++      hostManagedStatus: "Managed by {name}",
+       gitCommitAhead: "{count} commit ahead of tracked upstream",
+       gitCommitsAhead: "{count} commits ahead of tracked upstream",
+       gitDiverged: "Diverged · {ahead} ahead, {behind} behind",
+diff --git a/ui/src/pages/config/updates-actions.test.tsx b/ui/src/pages/config/updates-actions.test.tsx
+index 2362cbbd90f7add93b13236535e3b1eafa1ca833..e08feeda2c4677b3923e92222bd28abccfbc35ca 100644
+--- a/ui/src/pages/config/updates-actions.test.tsx
++++ b/ui/src/pages/config/updates-actions.test.tsx
+@@ -96,6 +96,38 @@ it("offers retry after rollback without telling the user to diagnose before retr
+   expect(onUpdateNow).toHaveBeenCalledOnce();
+ });
+ 
++it("replaces the Gateway update action with host instructions until ownership clears", () => {
++  const onUpdateNow = vi.fn(async () => {});
++  const updateInstallOwner = {
++    displayName: "Test desktop app",
++    updateHint: "Open the desktop app and choose Check for Updates.",
++  };
++  renderUpdates({ onUpdateNow, update: { updateInstallOwner } });
++  expect(container.textContent).toContain(updateInstallOwner.displayName);
++  expect(container.textContent).toContain(updateInstallOwner.updateHint);
++  const enabled = [...container.querySelectorAll<HTMLButtonElement>("button:enabled")];
++  expect(enabled.map((button) => button.textContent?.trim())).not.toContain("Update Gateway…");
++  renderUpdates({ onUpdateNow, update: { updateInstallOwner: null } });
++  expect(container.textContent).not.toContain(updateInstallOwner.updateHint);
++  row("Update Gateway…").querySelector<HTMLButtonElement>("button")!.click();
++  expect(onUpdateNow).toHaveBeenCalledOnce();
++});
++
++it("does not offer a retry for an explicitly non-retryable rejection", () => {
++  const banner = { tone: "danger", text: "Update request refused" } as const;
++  const onUpdateNow = vi.fn(async () => {});
++  const retry = () =>
++    [...container.querySelectorAll<HTMLButtonElement>("button:enabled")].find(
++      (button) => button.textContent?.trim() === "Retry update",
++    );
++  renderUpdates({ onUpdateNow, update: { updateStatusBanner: { ...banner, retryable: false } } });
++  expect(container.textContent).toContain(banner.text);
++  expect(retry()).toBeUndefined();
++  renderUpdates({ onUpdateNow, update: { updateStatusBanner: banner } });
++  retry()?.click();
++  expect(onUpdateNow).toHaveBeenCalledOnce();
++});
++
+ it("shows a failed confirmation load and retries the command", async () => {
+   const onUpdateNow = vi
+     .fn<() => Promise<void>>()
+diff --git a/ui/src/pages/config/updates-recorded-attempt.tsx b/ui/src/pages/config/updates-recorded-attempt.tsx
+index 52ab594f933c7c1e24fadb3058cb574801bab9d1..d42d38d0727a82704c3d5fa545a3aa6024996598 100644
+--- a/ui/src/pages/config/updates-recorded-attempt.tsx
++++ b/ui/src/pages/config/updates-recorded-attempt.tsx
+@@ -122,7 +122,13 @@ export function RecordedAttempt(
+                     {t("updates.page.diagnoseFailure")}
+                   </button>
+                 </Show>
+-                <Show when={failed()}>
++                <Show
++                  when={
++                    failed() &&
++                    !props.update.updateInstallOwner &&
++                    props.update.updateStatusBanner?.retryable !== false
++                  }
++                >
+                   <button
+                     class="btn btn--sm primary"
+                     type="button"
+diff --git a/ui/src/pages/config/updates-status.tsx b/ui/src/pages/config/updates-status.tsx
+index 3bc86b7fcf22f407792ab98566400fee767aa57f..4d49b06d545e926ab6a3b043d9eed1205a2368a7 100644
+--- a/ui/src/pages/config/updates-status.tsx
++++ b/ui/src/pages/config/updates-status.tsx
+@@ -53,6 +53,10 @@ export function UpdatesStatus(props: UpdatesViewProps & { checking: boolean }) {
+             ? "warn"
+             : "accent";
+       label = props.update.updateStatusBanner.text;
++    } else if (props.update.updateInstallOwner) {
++      label = t("updates.page.hostManagedStatus", {
++        name: props.update.updateInstallOwner.displayName,
++      });
+     } else if (props.update.updateSchedule?.install?.kind === "git") {
+       const git = props.update.updateSchedule.install.git;
+       if (!git) {
+diff --git a/ui/src/pages/config/updates.tsx b/ui/src/pages/config/updates.tsx
+index f4e8aa6f1d077b5fa294c3503aae02f9fa1b1270..ad111dbca7a7dbd20be0d2479fecfbf78f2e9c63 100644
+--- a/ui/src/pages/config/updates.tsx
++++ b/ui/src/pages/config/updates.tsx
+@@ -623,32 +623,44 @@ function GatewayUpdates(props: UpdatesViewProps) {
+         <Show when={!run()}>
+           <CommitList {...props} />
+         </Show>
+-        <SettingsRow
+-          title={t("updates.page.updateNow")}
+-          description={t(
+-            formatUpdateTargetLabel(props.update.updateSchedule, props.update.updateAvailable)
+-              ? "updates.page.updateNowDescription"
+-              : "updates.page.noKnownUpdateDescription",
+-          )}
+-          control={
+-            <button
+-              type="button"
+-              class="btn"
+-              title={updateButtonTitle()}
+-              disabled={
+-                confirming() ||
+-                props.updateBusy ||
+-                props.update.updateStatusRefreshing ||
+-                !props.canUpdate ||
+-                checkRequired()
++        <Show
++          when={props.update.updateInstallOwner}
++          fallback={
++            <SettingsRow
++              title={t("updates.page.updateNow")}
++              description={t(
++                formatUpdateTargetLabel(props.update.updateSchedule, props.update.updateAvailable)
++                  ? "updates.page.updateNowDescription"
++                  : "updates.page.noKnownUpdateDescription",
++              )}
++              control={
++                <button
++                  type="button"
++                  class="btn"
++                  title={updateButtonTitle()}
++                  disabled={
++                    confirming() ||
++                    props.updateBusy ||
++                    props.update.updateStatusRefreshing ||
++                    !props.canUpdate ||
++                    checkRequired()
++                  }
++                  onClick={() => void updateNow()}
++                >
++                  <Icon name="download" />
++                  {props.updateBusy ? t("updates.page.updating") : t("updates.page.updateNow")}
++                </button>
+               }
+-              onClick={() => void updateNow()}
+-            >
+-              <Icon name="download" />
+-              {props.updateBusy ? t("updates.page.updating") : t("updates.page.updateNow")}
+-            </button>
++            />
+           }
+-        />
++        >
++          {(owner) => (
++            <SettingsRow
++              title={t("updates.page.hostManagedStatus", { name: owner().displayName })}
++              description={owner().updateHint}
++            />
++          )}
++        </Show>
+       </SettingsSection>
+       <p class="settings-page__hint">
+         <a href="https://docs.openclaw.ai/install/update-troubleshooting" target="_blank">
+@@ -659,13 +671,20 @@ function GatewayUpdates(props: UpdatesViewProps) {
+         fallback={(error, reset) => (
+           <InlineAlert tone="danger" role="alert">
+             {formatUiError(error())}
+-            <RetryAction
+-              type="button"
+-              onRetry={() => {
+-                reset();
+-                void updateNow();
+-              }}
+-            />
++            <Show
++              when={
++                !props.update.updateInstallOwner &&
++                props.update.updateStatusBanner?.retryable !== false
++              }
++            >
++              <RetryAction
++                type="button"
++                onRetry={() => {
++                  reset();
++                  void updateNow();
++                }}
++              />
++            </Show>
+           </InlineAlert>
+         )}
+       >

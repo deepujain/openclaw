@@ -8,12 +8,26 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const [leg, source, output, expectedTree, ...extra] = process.argv.slice(2);
+const [leg, source, output, expectedTree, scenario, ...extra] = process.argv.slice(2);
 assert.ok(['base', 'candidate'].includes(leg) && source && output && !extra.length,
   'Usage: node built-settings-proof.mjs base|candidate SOURCE RESULT_DIR [EXPECTED_GIT_TREE]');
 assert.equal(process.platform, 'linux', 'Run only in the disposable Linux proof container');
 assert.deepEqual(fs.readdirSync('/sys/class/net'), ['lo'], 'Run proof legs with --network=none');
 const root = fs.realpathSync(source);
+assert.notEqual(process.getuid(), 0);
+const pins = JSON.parse(fs.readFileSync("/proof/pins.json", "utf8"));
+assert.ok(expectedTree && expectedTree === pins[`${leg}Tree`]);
+if (scenario === undefined) {
+  for (const mode of ["standalone", "managed"]) {
+    const child = spawnSync(process.execPath, [process.argv[1], leg, source, output, expectedTree, mode], { stdio: "inherit" });
+    if (child.error) throw child.error;
+    if (child.status !== 0) process.exit(child.status ?? 1);
+  }
+  process.exit(0);
+}
+assert.ok(["managed", "standalone"].includes(scenario));
+const marked = scenario === "managed";
+const { isUpdateStatusResult } = await import("/proof/released.mjs");
 const result = resolve(output);
 const fixed = leg === 'candidate';
 const cli = join(root, 'openclaw.mjs');
@@ -118,16 +132,15 @@ try {
     assert.equal(git(['diff', '--quiet', '--no-ext-diff', '--no-textconv', expectedTree, '--']).status, 0,
       'Tracked build inputs differ from expected tree');
   }
-  try { fs.writeFileSync(marker, JSON.stringify(markerJson) + '\n', { flag: 'wx' }); ownMarker = true; }
-  catch (err) {
-    if (err.code !== 'EEXIST') throw err;
-    assert.deepEqual(JSON.parse(fs.readFileSync(marker)), markerJson, 'Unexpected existing ownership marker; not replacing it');
+  assert.equal(fs.lstatSync(marker, { throwIfNoEntry: false }), undefined);
+  if (marked) {
+    fs.writeFileSync(marker, JSON.stringify(markerJson) + "\n", { flag: "wx" }); ownMarker = true;
   }
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
   fs.writeFileSync(config, JSON.stringify({ gateway: { mode: 'local', bind: 'loopback', port,
     auth: { mode: 'token', token: randomBytes(32).toString('hex') }, controlUi: { enabled: true, root: uiRoot } },
-    update: { channel: 'stable', checkOnStart: true, auto: { enabled: true } }, discovery: { mdns: { mode: 'off' } } }));
+    update: { channel: "stable", checkOnStart: false, auto: { enabled: false } }, discovery: { mdns: { mode: "off" } } }));
   tell('starting built Gateway on loopback');
   async function startGateway() {
     const gateway = start(['gateway', 'run', '--bind', 'loopback', '--port', String(port)]);
@@ -144,7 +157,7 @@ try {
       await sleep(350);
     }
   }
-  await startGateway();
+  const firstGateway = await startGateway();
   tell('launching Chromium');
   browser = await launchBrowser();
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: 'en-US',
@@ -154,21 +167,41 @@ try {
   page.setDefaultTimeout(60_000);
   const verify = expect.configure({ timeout: 60_000 });
   const wsOrigin = origin.replace('http:', 'ws:');
-  let visitingSettings = false, statusReply, mutations = 0;
-  page.on('websocket', socket => {
-    if (new URL(socket.url()).origin !== wsOrigin) return;
+  let visitingSettings = false, statusReply, statusSocket, runFrame, mutations = 0;
+  let replacing = false, replacementRead = false, faultRuns = 0, armed = false;
+  const retryText = "Update temporarily unavailable in the proof fixture";
+  await context.routeWebSocket("**/*", socket => {
+    if (new URL(socket.url()).origin !== wsOrigin) { socket.close({code:1008}); return; }
+    const replacement = replacing;
+    let validatedRead = false;
+    const upstream = socket.connectToServer();
     const settingsSocket = visitingSettings;
     const ids = new Set();
-    socket.on('framesent', ({ payload }) => {
+    const runs = new Set();
+    socket.onMessage(payload => {
       const frame = parseFrame(payload);
-      if (frame?.type !== 'req') return;
-      if (settingsSocket && frame.method === 'update.status' && frame.params?.refreshCheckout === true) ids.add(frame.id);
-      if (frame.method === 'update.run') mutations++;
+      if (frame?.type === "req" && settingsSocket && frame.method === "update.status" && (replacement || frame.params?.refreshCheckout === true)) ids.add(frame.id);
+      if (frame?.type === "req" && frame.method === "update.run") {
+        mutations++;
+        if (replacement) {
+          assert.ok(validatedRead && armed, "Unexpected replacement update request");
+          armed = false; faultRuns++;
+          socket.send(JSON.stringify({type:"res", id:frame.id, ok:false, error:{code:"UNAVAILABLE", message:retryText, retryable:true}}));
+          return;
+        }
+        assert.ok(marked && armed && !replacing && mutations === 1 && socket === statusSocket, "Refusing to forward unexpected update request");
+        armed = false; runs.add(frame.id);
+      }
+      upstream.send(payload);
     });
-    socket.on('framereceived', ({ payload }) => {
+    upstream.onMessage(payload => {
       const frame = parseFrame(payload);
-      if (frame?.type !== 'res' || !ids.delete(frame.id) || !frame.ok) return;
-      statusReply = frame.payload;
+      if (frame?.type === "res" && ids.delete(frame.id) && frame.ok) {
+        if (replacement) { assert.equal(isUpdateStatusResult(frame.payload), true); validatedRead = true; replacementRead = true; }
+        else if (!statusReply) { statusReply = frame.payload; statusSocket = socket; }
+      }
+      if (frame?.type === "res" && runs.delete(frame.id) && !runFrame) runFrame = frame;
+      socket.send(payload);
     });
   });
   function parseFrame(payload) { try { return JSON.parse(payload.toString()); } catch { return null; } }
@@ -197,45 +230,90 @@ try {
   assert.ok(bundle.equals(fs.readFileSync(join(uiRoot, new URL(loaded.url()).pathname))), 'Served entry differs from the tested build');
   tell('checking the Settings update.status refresh');
   await verify.poll(() => Boolean(statusReply)).toBe(true);
-  const { schedule, updateAvailable, activeRun, lastRun } = statusReply;
-  assert.equal(schedule.channel, 'stable');
-  assert.equal(schedule.autoEnabled, !fixed, 'Effective Gateway auto-update policy for the marked install');
-  assert.deepEqual(schedule.install, fixed ? { kind: 'host', host: owner } : undefined);
-  assert.equal(updateAvailable, null);
-  assert.equal(schedule.target, undefined);
-  assert.equal(schedule.campaign, undefined);
-  assert.equal(activeRun, undefined);
-  assert.equal(lastRun, undefined);
+  assert.equal(isUpdateStatusResult(statusReply), true, "Released validator rejected actual update.status reply");
+  const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+  console.log(`[${leg}/${scenario}] release-validator=${pins.validatorBlob} status-valid=true status-sha256=${sha256(JSON.stringify(statusReply))}`);
   const view = page.locator('#config-section-update');
   const section = name => view.locator('.settings-section').filter({ has: page.getByRole('heading', { name, exact: true }) });
   const status = section('Update status');
   const update = view.getByRole('button', { name: /^Update Gateway(?:…|\.{3})?$/i, includeHidden: true });
   const managed = `Managed by ${owner.displayName}`;
-  const hint = status.getByText(`${managed}. ${owner.updateHint}`, { exact: true });
-  tell('checking ownership label and Gateway update action');
-  await verify(status.getByText(fixed ? managed : 'Update status unavailable', { exact: true })).toBeVisible();
-  if (fixed) {
-    await verify(hint).toBeVisible();
-    await verify(update).toHaveCount(0);
+  const ownerRow = status.locator(".settings-row").filter({ has: page.getByText(owner.updateHint, { exact: true }) });
+  await verify(update).toBeEnabled();
+  await verify(ownerRow).toHaveCount(0);
+  assert.equal(mutations, 0, "Cold Settings issued update.run");
+  await update.click();
+  const modal = page.locator("openclaw-modal-dialog").filter({ has: page.locator(".update-run-dialog") });
+  const footer = modal.locator("openclaw-modal-actions");
+  const action = name => footer.getByRole("button", { name, exact: true });
+  await verify(action("Update and restart")).toBeEnabled();
+  assert.equal(mutations, 0, "Opening confirmation issued update.run");
+  if (marked) {
+    armed = true;
+    await action("Update and restart").click();
+    await verify.poll(() => Boolean(runFrame)).toBe(true);
+    assert.equal(runFrame.ok, false);
+    assert.equal(runFrame.error.code, "UNAVAILABLE");
+    assert.equal(runFrame.error.retryable, false);
+    assert.equal(runFrame.error.details.reason, "host-owned-install");
+    assert.deepEqual(runFrame.error.details.installOwner, markerJson);
+    if (fixed) {
+      await verify(modal.getByText(owner.updateHint, { exact: true })).toBeVisible();
+      await verify(action("Retry update")).toHaveCount(0);
+      await verify(action("Review update")).toHaveCount(0);
+    } else {
+      await verify(modal).toContainText("Couldn’t update OpenClaw.");
+      await verify(action("Retry update")).toBeVisible();
+    }
+    await action("Close").click();
+    await verify(modal).toHaveCount(0);
+    if (fixed) {
+      await verify(ownerRow.getByText(managed, { exact: true })).toBeVisible();
+      await verify(update).toHaveCount(0);
+    } else {
+      await verify(status).toContainText("Couldn’t update OpenClaw.");
+      await verify(update).toBeEnabled();
+    }
   } else {
-    await verify(hint).toHaveCount(0);
-    await verify(update).toBeVisible();
+    await action("Cancel").click();
+    await verify(modal).toHaveCount(0);
+    await verify(ownerRow).toHaveCount(0);
     await verify(update).toBeEnabled();
   }
   tell('checking that Settings has no active update countdown');
   await verify(view.getByRole('timer', { includeHidden: true })).toHaveCount(0);
   await verify(page.getByText(/(?:updating in|restarting in|forced update in|resumes in)\s+\d/i)).toHaveCount(0);
-  await status.scrollIntoViewIfNeeded();
-  await page.evaluate(() => document.fonts.ready.then(() => true));
-  const png = await status.screenshot({ type: 'png', animations: 'disabled' });
-  assert.equal(mutations, 0, 'Unexpected update.run request');
-  fs.writeFileSync(image, png, { flag: 'wx' });
-  fs.chmodSync(image, 0o644);
-  const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
-  console.log(`[${leg}] tree=${expectedTree ?? 'not-supplied'} gateway-entry-sha256=${sha256(fs.readFileSync(entry))} ui-entry-sha256=${sha256(bundle)} png-sha256=${sha256(png)}`);
+  if (marked) {
+    await status.scrollIntoViewIfNeeded();
+    await page.evaluate(() => document.fonts.ready.then(() => true));
+    const png = await status.screenshot({ type: "png", animations: "disabled" });
+    fs.writeFileSync(image, png, { flag: "wx" }); fs.chmodSync(image, 0o644);
+    console.log(`[${leg}/managed] screenshot-sha256=${sha256(png)}`);
+  }
+  assert.equal(mutations, marked ? 1 : 0);
+  console.log(`[${leg}/${scenario}] tree=${expectedTree} update.run=${mutations} gateway-entry-sha256=${sha256(fs.readFileSync(entry))} ui-entry-sha256=${sha256(bundle)}`);
+  if (marked && fixed) {
+    tell("reconnecting this tab to a separately managed Gateway on the same endpoint");
+    replacing = true;
+    assert.ok(ownMarker && firstGateway.pid && firstGateway.exitCode === null && firstGateway.signalCode === null);
+    const exited = new Promise(done => firstGateway.once("close", done));
+    signalGroup(firstGateway.pid, "SIGTERM"); await exited; groups.delete(firstGateway.pid);
+    await page.waitForFunction(() => window.openclawControlUi?.snapshot().gatewayPhase !== "connected");
+    fs.unlinkSync(marker); ownMarker = false;
+    await startGateway(); await connected();
+    await verify.poll(() => replacementRead).toBe(true);
+    await verify(ownerRow).toHaveCount(0); await verify(update).toBeEnabled();
+    assert.equal(faultRuns, 0, "Reconnect issued update.run");
+    await update.click(); armed = true; await action("Update and restart").click();
+    await verify(modal).toContainText(retryText); await verify(action("Retry update")).toBeEnabled();
+    assert.equal(faultRuns, 1, "Expected one fixture refusal and no automatic retry");
+    await action("Close").click(); await verify(modal).toHaveCount(0);
+    await verify(status).toContainText(retryText); await verify(update).toBeEnabled();
+    tell("same-tab reconnect cleared ownership; a simulated retryable refusal retained Retry");
+  }
 } catch (err) {
   const message = String(err.message).replace(/(https?|wss?):\/\/[^\s"'<>]+/g, '[URL]').slice(0, 2400);
   console.error(`FAIL ${leg} (${stage}): ${message}`);
   process.exitCode = 1;
 } finally { await finish(); }
-if (!process.exitCode) console.log(`PASS ${leg}: ${image}`);
+if (!process.exitCode) console.log(`PASS ${leg}/${scenario}`);
