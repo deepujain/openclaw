@@ -1,6 +1,6 @@
 set -euo pipefail
 umask 077
-case "$1" in browser) lane=$1 ;; *) exit 2 ;; esac
+case "$1" in browser|static) lane=$1 ;; *) exit 2 ;; esac
 export CONTROL=/control SCRATCH=/home/node/proof SOURCE=/home/node/source BASE=/home/node/parent
 export PROOF_OFFLINE=0
 export CI=true GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
@@ -32,6 +32,7 @@ test "$(git show -s --format='%T %P' HEAD)" = "$tree $parent"
 test -z "$(git status --porcelain)"
 unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE
 printf 'lane=%s candidate_tree=%s candidate_checkout=%s published_parent=%s stable=%s\n' "$lane" "$tree" "$proof" "$parent" "$STABLE_VERSION"
+if [[ $lane == static ]]; then exec bash "$CONTROL/static.sh"; fi
 node "$CONTROL/gateway/watch-check.mjs"
 /usr/bin/python3 -I "$CONTROL/gateway/paint.py" --self-test
 bash "$CONTROL/sdk/build.sh"
