@@ -1,0 +1,695 @@
+diff --git a/apps/macos/Sources/OpenClaw/GatewayLaunchAgentManager+ServiceAuthority.swift b/apps/macos/Sources/OpenClaw/GatewayLaunchAgentManager+ServiceAuthority.swift
+index ca6cda8f89f92e322e866784d28278acf1d8cb8e..557edb35e337172c7a39c89d67ed9d341563918b 100644
+--- a/apps/macos/Sources/OpenClaw/GatewayLaunchAgentManager+ServiceAuthority.swift
++++ b/apps/macos/Sources/OpenClaw/GatewayLaunchAgentManager+ServiceAuthority.swift
+@@ -41,12 +41,19 @@ extension GatewayLaunchAgentManager {
+         let wrapper: String?
+ 
+         init(plist: Data?, environment: Data?, wrapper: Data?) {
+-            func digest(_ data: Data) -> String {
+-                SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+-            }
+-            self.plist = plist.map(digest)
+-            self.environment = environment.map(digest)
+-            self.wrapper = wrapper.map(digest)
++            self.plist = plist.map(Self.digest)
++            self.environment = environment.map(Self.digest)
++            self.wrapper = wrapper.map(Self.digest)
++        }
++
++        func rollbackDigest(usesGeneratedEnvironment: Bool) -> String? {
++            guard usesGeneratedEnvironment else { return self.plist }
++            guard let plist, let environment, let wrapper else { return nil }
++            return Self.digest(Data("\(plist):\(environment):\(wrapper)".utf8))
++        }
++
++        private static func digest(_ data: Data) -> String {
++            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+         }
+ 
+         var withoutPlist: Self {
+diff --git a/apps/macos/Sources/OpenClaw/StaleGatewayServiceReplacement.swift b/apps/macos/Sources/OpenClaw/StaleGatewayServiceReplacement.swift
+index 402304e1e9cdb4eb98ec07900f7bc4a58030a1a4..2b01368a5b0375d2a8fa22efa367ac748d989021 100644
+--- a/apps/macos/Sources/OpenClaw/StaleGatewayServiceReplacement.swift
++++ b/apps/macos/Sources/OpenClaw/StaleGatewayServiceReplacement.swift
+@@ -107,6 +107,8 @@ struct StaleGatewayServiceReplacement {
+         allowUnconfigured: Bool) -> Self?
+     {
+         guard let authority = replacementAuthority(for: previous), let digest = authority.definition.plist,
++              let rollbackDigest = authority.definition.rollbackDigest(
++                  usesGeneratedEnvironment: previous.usesGeneratedEnvironment),
+               let home = authority.registrationHome(for: .current),
+               let entrypoint = previous.prefix.last else { return nil }
+         let checkCurrent: @MainActor @Sendable () async throws -> Void = {
+@@ -122,7 +124,7 @@ struct StaleGatewayServiceReplacement {
+             },
+             restore: {
+                 let error = await GatewayLaunchAgentManager.runDaemonCommand(
+-                    ["start", "--expected-launchd-definition", digest],
++                    ["start", "--expected-launchd-definition", rollbackDigest],
+                     runtime: runtime, legacyAuthority: previous, expectedServiceAuthority: authority,
+                     checkCurrent: checkCurrent)
+                 if error != nil {
+diff --git a/apps/macos/Tests/OpenClawIPCTests/GatewayProcessManagerTests.swift b/apps/macos/Tests/OpenClawIPCTests/GatewayProcessManagerTests.swift
+index 458cda3bf4389c0d67d2a12456e9f4f95685bcdb..699f3569c5dd89992ead6c1b4c9aae034664cb48 100644
+--- a/apps/macos/Tests/OpenClawIPCTests/GatewayProcessManagerTests.swift
++++ b/apps/macos/Tests/OpenClawIPCTests/GatewayProcessManagerTests.swift
+@@ -1,3 +1,4 @@
++import CryptoKit
+ import Darwin
+ import Foundation
+ import Observation
+@@ -449,18 +450,29 @@ struct GatewayProcessManagerTests {
+     private func writeManagedLaunchAgent(
+         port: Int = 29871,
+         label: String? = AppProfile.current.gatewayLaunchAgentLabel,
+-        serviceHome: String? = nil) throws
++        serviceHome: String? = nil,
++        generatedEnvironment: Bool = false) throws
+     {
+         let runtime = AppProfile.current.stateDirectoryURL().appendingPathComponent("runtime/build-one")
+         let plist = GatewayLaunchAgentManager.plistURL(
+             homeDirectory: LaunchAgentPlist.homeDirectoryURL, profile: .current)
+         try FileManager.default.createDirectory(
+             at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+-        let arguments = [
++        var arguments = [
+             runtime.appendingPathComponent("bin/bun").path,
+             runtime.appendingPathComponent("lib/node_modules/openclaw/openclaw.mjs").path,
+             "gateway", "--port", String(port),
+         ]
++        if generatedEnvironment {
++            let state = OpenClawPaths.stateDirURL
++            let artifacts = GatewayLaunchAgentManager.generatedEnvironmentArtifacts(
++                directory: state.appendingPathComponent("service-env"), profile: .current)
++            try FileManager.default.createDirectory(
++                at: artifacts.environment.deletingLastPathComponent(), withIntermediateDirectories: true)
++            try Data(StaleGatewayServiceReplacementTests.WrapperFixture.legacy.contents.utf8).write(to: artifacts.wrapper)
++            try Data("export OPENCLAW_STATE_DIR='\(state.path)'\n".utf8).write(to: artifacts.environment)
++            arguments = ["/bin/sh", artifacts.wrapper.path, artifacts.environment.path] + arguments
++        }
+         var definition: [String: Any] = ["ProgramArguments": arguments]
+         definition["Label"] = label
+         if let serviceHome { definition["EnvironmentVariables"] = ["HOME": serviceHome] }
+@@ -1421,7 +1433,7 @@ struct GatewayProcessManagerTests {
+     @Test(arguments: [false, true])
+     func `rollback uses only this build's guarded start while custody holds`(changedDefinition: Bool) async throws {
+         try await self.withLaunchAgentEnvironment(statusPayload: #"{"ok":true,"unloadedByThisStop":true}"#) {
+-            try self.writeManagedLaunchAgent()
++            try self.writeManagedLaunchAgent(generatedEnvironment: true)
+             let previous = try #require(GatewayLaunchAgentManager.installedServiceCLI())
+             let authority = try #require(previous.serviceAuthority)
+             let digest = try #require(authority.definition.plist)
+@@ -1444,7 +1456,11 @@ struct GatewayProcessManagerTests {
+             }
+             var expected = [["gateway", "stop", "--force", "--expected-launchd-definition", digest, "--json"]]
+             if !changedDefinition {
+-                expected.append(["gateway", "start", "--expected-launchd-definition", digest, "--json"])
++                let env = try #require(authority.definition.environment)
++                let wrapper = try #require(authority.definition.wrapper)
++                let rollback = SHA256.hash(data: Data("\(digest):\(env):\(wrapper)".utf8))
++                    .map { String(format: "%02x", $0) }.joined()
++                expected.append(["gateway", "start", "--expected-launchd-definition", rollback, "--json"])
+             }
+             let commands = expected.map {
+                 AppProfile.current.localCLICommand(prefix: runtime.cliCommand, arguments: $0)
+diff --git a/src/cli/daemon-cli/install.definition-repair.test.ts b/src/cli/daemon-cli/install.definition-repair.test.ts
+index 12ce2cd7a9f50802195099081a2237274945ef49..63450ccfc061d5c64edc40c641afa4f519069000 100644
+--- a/src/cli/daemon-cli/install.definition-repair.test.ts
++++ b/src/cli/daemon-cli/install.definition-repair.test.ts
+@@ -10,6 +10,10 @@ import { maybeRepairGatewayServiceConfig } from "../../commands/doctor-gateway-s
+ import { restoreDoctorGatewayService } from "../../commands/doctor-maintenance-restoration.js";
+ import { createDoctorPrompter } from "../../commands/doctor-prompter.js";
+ import type { OpenClawConfig } from "../../config/config.js";
++import {
++  LAUNCH_AGENT_ENV_FILE_HEADER,
++  buildLaunchAgentEnvironmentWrapper,
++} from "../../daemon/launchd-env-wrapper.js";
+ import { createTestLaunchAgentPlist } from "../../daemon/launchd-install.test-support.js";
+ import { buildLaunchAgentPlist } from "../../daemon/launchd-plist.js";
+ import { decodeLaunchAgentPlistFixture } from "../../daemon/launchd-plist.test-support.js";
+@@ -472,18 +476,46 @@ async function runStandaloneDoctor(
+   });
+ }
+ 
++async function registeredRollbackFixture(profile?: string) {
++  const home = await fs.realpath(dirs.make("app-gateway-rollback-"));
++  const label = `ai.openclaw.${profile ?? "rollback-test"}`;
++  process.env = {
++    HOME: home,
++    NODE_ENV: "test",
++    ...(profile ? { OPENCLAW_PROFILE: profile } : { OPENCLAW_LAUNCHD_LABEL: label }),
++  };
++  vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
++  mockSystemAccountHome();
++  vi.spyOn(temporaryState, "resolvePreferredOpenClawTmpDir").mockReturnValue(home);
++  vi.spyOn(exec, "runExec").mockImplementation(async (file, args, options) => {
++    if (file !== "/usr/bin/plutil" || typeof options !== "object" || !options.input) {
++      throw new Error(`Unexpected fixture subprocess: ${file}`);
++    }
++    return decodeLaunchAgentPlistFixture(options.input, args[1]);
++  });
++  const domain = `gui/${process.getuid?.() ?? 501}`;
++  const plist = resolveLaunchAgentPlistPath(process.env);
++  const program = new Command();
++  addGatewayServiceCommands(program.command("gateway"));
++  return {
++    home,
++    label,
++    plist,
++    print: ["print", `${domain}/${label}`],
++    bootstrap: ["bootstrap", domain, plist],
++    absent: `Could not find service "${label}" in domain for user ${domain.replace("/", ": ")}`,
++    start: (digest: string) =>
++      program.parseAsync(["gateway", "start", "--json", "--expected-launchd-definition", digest], {
++        from: "user",
++      }),
++  };
++}
++
+ describe.skipIf(process.platform === "win32")("service definition repair", () => {
+   it.each(["absent", "changed", "system owner", "loaded", "collision", "timeout"])(
+     "rolls back through registered gateway start without adopting or repairing: %s",
+     async (scenario) => {
+-      const home = await fs.realpath(dirs.make("app-gateway-rollback-"));
+-      const label = "ai.openclaw.rollback-test";
+-      process.env = { HOME: home, NODE_ENV: "test", OPENCLAW_LAUNCHD_LABEL: label };
+-      vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+-      mockSystemAccountHome();
+-      vi.spyOn(temporaryState, "resolvePreferredOpenClawTmpDir").mockReturnValue(home);
+-      const domain = `gui/${process.getuid?.() ?? 501}`;
+-      const plist = resolveLaunchAgentPlistPath(process.env);
++      const { label, plist, print, bootstrap, absent, start } = await registeredRollbackFixture();
+       const bytes = createTestLaunchAgentPlist({
+         label,
+         programArguments: ["/fixture/old-gateway"],
+@@ -498,15 +530,6 @@ describe.skipIf(process.platform === "win32")("service definition repair", () =>
+       if (scenario === "system owner") {
+         native.systemOwner.mockRejectedValueOnce(new Error("System LaunchDaemon owns this label"));
+       }
+-      vi.spyOn(exec, "runExec").mockImplementation(async (file, args, options) => {
+-        if (file !== "/usr/bin/plutil" || typeof options !== "object" || !options.input) {
+-          throw new Error(`Unexpected fixture subprocess: ${file}`);
+-        }
+-        return decodeLaunchAgentPlistFixture(options.input, args[1]);
+-      });
+-      const print = ["print", `${domain}/${label}`];
+-      const bootstrap = ["bootstrap", domain, plist];
+-      const absent = `Could not find service "${label}" in domain for user ${domain.replace("/", ": ")}`;
+       native.directLaunchctl.mockImplementation(async (args) => {
+         if (args[0] === "print") {
+           return scenario === "loaded"
+@@ -517,17 +540,12 @@ describe.skipIf(process.platform === "win32")("service definition repair", () =>
+           ? nativeResult("", 130, "already exists in domain")
+           : { ...nativeResult(), termination: scenario === "timeout" ? "timeout" : "exit" };
+       });
+-      const program = new Command();
+-      addGatewayServiceCommands(program.command("gateway"));
+-      const start = program.parseAsync(
+-        ["gateway", "start", "--json", "--expected-launchd-definition", digest],
+-        { from: "user" },
+-      );
++      const result = start(digest);
+       if (scenario === "absent") {
+-        await start;
++        await result;
+         expect(response()).toMatchObject({ ok: true, result: "started" });
+       } else {
+-        await expect(start).rejects.toThrow("fixture-exit:1");
++        await expect(result).rejects.toThrow("fixture-exit:1");
+         expect(response().ok).toBe(false);
+       }
+       const expectedCalls =
+@@ -542,6 +560,92 @@ describe.skipIf(process.platform === "win32")("service definition repair", () =>
+     },
+   );
+ 
++  it.each([
++    "unchanged shell wrapper",
++    "unchanged direct wrapper",
++    "changed state dir",
++    "bare plist digest with changed state dir",
++    "changed wrapper",
++    "missing environment",
++    "missing wrapper",
++  ])("binds wrapped rollback through registered gateway start: %s", async (scenario) => {
++    const { home, label, plist, print, bootstrap, absent, start } =
++      await registeredRollbackFixture("work");
++    const state = path.join(home, ".openclaw-work");
++    const envDir = path.join(state, "service-env");
++    const environment = path.join(envDir, `${label}.env`);
++    const wrapper = path.join(envDir, `${label}-env-wrapper.sh`);
++    const envFileContents = (stateDir: string) =>
++      `${LAUNCH_AGENT_ENV_FILE_HEADER}\nexport OPENCLAW_STATE_DIR='${stateDir}'\n`;
++    const script = buildLaunchAgentEnvironmentWrapper();
++    await writeFixture(environment, envFileContents(state), 0o600);
++    const wrapperTarget = path.join(home, "original-wrapper.sh");
++    await writeFixture(wrapperTarget, script, 0o700);
++    await fs.symlink(wrapperTarget, wrapper);
++    const bytes = createTestLaunchAgentPlist({
++      label,
++      programArguments: [
++        ...(scenario === "unchanged direct wrapper" ? [] : ["/bin/sh"]),
++        wrapper,
++        environment,
++        "/fixture/old-gateway",
++      ],
++    });
++    await writeFixture(plist, bytes);
++    const hex = await Promise.all(
++      [plist, environment, wrapper].map(async (file) =>
++        createHash("sha256")
++          .update(await fs.realpath(file))
++          .update("\0")
++          .update(await fs.readFile(file))
++          .digest("hex"),
++      ),
++    );
++    const bare = scenario === "bare plist digest with changed state dir";
++    const digest = bare ? hex[0]! : createHash("sha256").update(hex.join(":")).digest("hex");
++    const changedState = scenario === "changed state dir" || bare;
++    const expectedEnv = envFileContents(changedState ? path.join(home, "other-state") : state);
++    const expectedWrapper = scenario === "changed wrapper" ? `${script}# operator edit\n` : script;
++    native.directLaunchctl.mockImplementation(async (args) => {
++      if (args[0] === "print") {
++        if (changedState) {
++          await fs.writeFile(environment, expectedEnv);
++        } else if (scenario === "changed wrapper") {
++          await fs.writeFile(wrapper, expectedWrapper);
++        } else if (scenario === "missing environment" || scenario === "missing wrapper") {
++          await fs.unlink(scenario === "missing environment" ? environment : wrapper);
++        }
++        return nativeResult("", 113, absent);
++      }
++      return nativeResult();
++    });
++
++    const unchanged = scenario.startsWith("unchanged");
++    if (unchanged) {
++      await start(digest);
++      expect(response()).toMatchObject({ ok: true, result: "started" });
++    } else {
++      await expect(start(digest)).rejects.toThrow("fixture-exit:1");
++      expect(response().ok).toBe(false);
++    }
++    expect(native.directLaunchctl.mock.calls.map(([args]) => args)).toEqual(
++      unchanged ? [print, bootstrap] : [print],
++    );
++    expect(native.launchctl).not.toHaveBeenCalled();
++    expect(native.systemctl).not.toHaveBeenCalled();
++    expect(await read(plist)).toBe(bytes);
++    if (scenario === "missing environment") {
++      await expect(fs.lstat(environment)).rejects.toMatchObject({ code: "ENOENT" });
++    } else {
++      expect(await read(environment)).toBe(expectedEnv);
++    }
++    if (scenario === "missing wrapper") {
++      await expect(fs.lstat(wrapper)).rejects.toMatchObject({ code: "ENOENT" });
++    } else {
++      expect(await read(wrapper)).toBe(expectedWrapper);
++    }
++  });
++
+   it("installs a stopped app Gateway through the native one-shot bootstrap with its stable Bun pin", async () => {
+     const home = await fs.realpath(dirs.make("app-gateway-install-"));
+     const state = path.join(home, ".openclaw");
+diff --git a/src/commands/doctor-gateway-legacy-services.test.ts b/src/commands/doctor-gateway-legacy-services.test.ts
+index eff76ab36607da00d6839745ec98bf78cc3935c8..73be906c523f414384535a896bf1ab6ca139cb71 100644
+--- a/src/commands/doctor-gateway-legacy-services.test.ts
++++ b/src/commands/doctor-gateway-legacy-services.test.ts
+@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
+ import path from "node:path";
+ import { err, ok, type Result } from "@openclaw/normalization-core/result";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import * as nativeExec from "../daemon/exec-file.js";
+ import type { ExtraGatewayService, GatewayServiceInventory } from "../daemon/inspect.js";
+ import type { LaunchctlResult } from "../daemon/launchd-exec.js";
+ import { withEnvAsync } from "../test-utils/env.js";
+@@ -352,15 +353,19 @@ it.skipIf(process.platform === "win32").each([false, true])(
+     );
+     mocks.execLaunchctl.mockImplementation(actual.execLaunchctl);
+     await withTempDir("openclaw-doctor-launchctl-", async (dir) => {
++      const fixture = path.join(dir, "launchctl");
+       await fs.writeFile(
+-        path.join(dir, "launchctl"),
++        fixture,
+         `#!/bin/sh\nif [ "$1" = print ]; then\n  printf 'Could not find service\\n' >&2\n  ${signal ? "kill -TERM $$" : "exit 113"}\nfi\nexit 0\n`,
+         { mode: 0o700 },
+       );
+-      const { rename } = mockPlistFs();
+-      await withEnvAsync({ PATH: dir }, async () => {
+-        await scan();
++      const exec = nativeExec.execFileUtf8;
++      vi.spyOn(nativeExec, "execFileUtf8").mockImplementation((file, args, options) => {
++        expect(file).toBe("/bin/launchctl");
++        return exec(fixture, args, options);
+       });
++      const { rename } = mockPlistFs();
++      await scan();
+       expect(rename).toHaveBeenCalledTimes(signal ? 0 : 1);
+       expectNoteContaining(
+         LEGACY_MAC_LABEL,
+diff --git a/src/commands/doctor-maintenance.service-inspection.test.ts b/src/commands/doctor-maintenance.service-inspection.test.ts
+index 41dbbd0224a758902537c7f3e983836651e97a64..fbeaa4c876d68890063b040f1341e25cf93a42e9 100644
+--- a/src/commands/doctor-maintenance.service-inspection.test.ts
++++ b/src/commands/doctor-maintenance.service-inspection.test.ts
+@@ -116,7 +116,7 @@ it.each([
+         "Failed to connect to user scope bus via local transport: No such file or directory";
+     } else if (command === "systemctl") {
+       result.stdout = args.includes("show") ? "ActiveState=active\nMainPID=1234" : "enabled";
+-    } else if (command === "launchctl") {
++    } else if (command === "/bin/launchctl") {
+       const system = args[1]?.startsWith("system/");
+       if (system && scenario.reason === "launchd-system-owned") {
+         result.stdout = "state = running\npid = 1234";
+diff --git a/src/daemon/launchd-ancestry.test-support.ts b/src/daemon/launchd-ancestry.test-support.ts
+index 189430498fa87b4cb8bd033f13a0625d8e8807fb..f6a9c2a90a6a97ebab79c4f1295ce08ac640f0d9 100644
+--- a/src/daemon/launchd-ancestry.test-support.ts
++++ b/src/daemon/launchd-ancestry.test-support.ts
+@@ -250,16 +250,12 @@ vi.mock("node:child_process", async () => {
+   );
+ });
+ 
+-vi.mock("./exec-file.js", async (importOriginal) => {
+-  const actual = await importOriginal<typeof import("./exec-file.js")>();
+-  return {
+-    execFileUtf8: vi.fn(async (...args: Parameters<typeof actual.execFileUtf8>) =>
+-      state.realExecFile
+-        ? await actual.execFileUtf8(...args)
+-        : { termination: "exit" as const, ...executeLaunchctlMock(args[0], args[1]) },
+-    ),
+-  };
+-});
++vi.mock("./exec-file.js", () => ({
++  execFileUtf8: vi.fn(async (file: string, args: string[]) => ({
++    termination: "exit" as const,
++    ...executeLaunchctlMock(file, args),
++  })),
++}));
+ 
+ // mock-isolation: Record restart handoffs without launching detached processes.
+ vi.mock("./launchd-restart-handoff.js", () => launchdRestartHandoffState);
+diff --git a/src/daemon/launchd-exec.ts b/src/daemon/launchd-exec.ts
+index 9bb0f6c4fd8485ab59deb108c29b68f46d2fc210..6d4a8848178daa8cb56734f7a6fb3fc15258dc9b 100644
+--- a/src/daemon/launchd-exec.ts
++++ b/src/daemon/launchd-exec.ts
+@@ -19,7 +19,8 @@ export async function execLaunchctl(
+   }
+   deadline?.signal.throwIfAborted();
+   const isWindows = process.platform === "win32";
+-  const file = isWindows ? getWindowsCmdExePath() : "launchctl";
++  const launchctl = process.platform === "darwin" ? "/bin/launchctl" : "launchctl";
++  const file = isWindows ? getWindowsCmdExePath() : launchctl;
+   const fileArgs = isWindows ? ["/d", "/s", "/c", "launchctl", ...args] : args;
+   const result = await execFileUtf8(
+     file,
+diff --git a/src/daemon/launchd-install-authority.test.ts b/src/daemon/launchd-install-authority.test.ts
+index 8865a6179e541a31e0d6f56e40961987e38d93ec..e11c9b8f325194b1c1fefe1dd627c32cc67aa528 100644
+--- a/src/daemon/launchd-install-authority.test.ts
++++ b/src/daemon/launchd-install-authority.test.ts
+@@ -168,6 +168,7 @@ it.each<[string, boolean, string | null | undefined, string[], number]>([
+   ["bootstrap", true, undefined, activation, 0],
+   ["competing-writer", false, "recovery-pending", [], 0],
+ ])("retains %s (transaction=%s)", async (boundary, transaction, outcome, actions, restores) => {
++  mockProcessPlatform("darwin");
+   const root = temporary.make("launchd-install-authority-");
+   const env = {
+     HOME: root,
+@@ -203,7 +204,7 @@ it.each<[string, boolean, string | null | undefined, string[], number]>([
+   const bootstrapDefinitions: string[] = [];
+   native.command.mockImplementation(async ([binary, nativeAction, target]) => {
+     const action = expectDefined(nativeAction, "Expected a native launchctl action");
+-    expect(binary).toBe("launchctl");
++    expect(binary).toBe("/bin/launchctl");
+     if (action === "bootout" || action === "unload") {
+       loaded = false;
+     }
+diff --git a/src/daemon/launchd-lifecycle.ts b/src/daemon/launchd-lifecycle.ts
+index d346dac53068303c8f700b6e75c41cb6ad918c30..794491f73c1858ef3bfe03b874d7c3ab3cbe5f91 100644
+--- a/src/daemon/launchd-lifecycle.ts
++++ b/src/daemon/launchd-lifecycle.ts
+@@ -15,7 +15,7 @@ import {
+ import { resolveLaunchAgentLabel } from "./launchd-label.js";
+ import { scheduleDetachedLaunchdRestartHandoff } from "./launchd-restart-handoff.js";
+ import {
+-  assertCapturedLaunchAgentAbsent,
++  assertCapturedLaunchAgentStartable,
+   bootstrapLaunchAgentOrThrow,
+   isLaunchctlAlreadyLoaded,
+   isUnsupportedGuiDomain,
+@@ -346,7 +346,7 @@ export async function startLaunchAgent(params: GatewayServiceControlArgs): Promi
+       throw new Error("Starting a captured LaunchAgent requires direct native service control.");
+     }
+     const domain = resolveLaunchAgentGuiDomain();
+-    const { label, plistPath } = await assertCapturedLaunchAgentAbsent(
++    const { label, plistPath } = await assertCapturedLaunchAgentStartable(
+       env,
+       params.expectedLaunchdDefinition,
+     );
+diff --git a/src/daemon/launchd-runtime.ts b/src/daemon/launchd-runtime.ts
+index e66830f68c2e75dbef623ad7406f0382de864052..84cb94868d8927bf48fc17b1a2ec0bdd20914b9a 100644
+--- a/src/daemon/launchd-runtime.ts
++++ b/src/daemon/launchd-runtime.ts
+@@ -27,6 +27,7 @@ import {
+ } from "./launchd-exec.js";
+ import { resolveLaunchAgentLabel } from "./launchd-label.js";
+ import {
++  LAUNCH_AGENT_ENV_WRAPPER_SHELL,
+   LAUNCH_AGENT_EXIT_TIMEOUT_SECONDS,
+   decodeLaunchdPlistMetadata,
+   readLaunchAgentProgramArgumentsFromFile,
+@@ -246,31 +247,51 @@ function matchesLoadedLaunchAgentDefinition(
+   );
+ }
+ 
+-export async function readCapturedLaunchAgentDefinition(
+-  env: GatewayServiceEnv,
+-  expectedDefinition: string,
+-) {
+-  const label = resolveLaunchAgentLabel(env);
+-  const plistPath = resolveLaunchAgentPlistPath(env);
+-  const resolvedPath = await fs.realpath(plistPath);
++async function readLaunchAgentFileCapture(filePath: string) {
++  const resolvedPath = await fs.realpath(filePath);
+   const contents = await fs.readFile(resolvedPath);
+   const digest = createHash("sha256")
+     .update(resolvedPath)
+     .update("\0")
+     .update(contents)
+     .digest("hex");
+-  if (digest !== expectedDefinition) {
++  return { contents, digest };
++}
++
++function assertCapturedDigest(actual: string, expected: string) {
++  if (actual !== expected) {
+     throw new Error(
+       "The selected LaunchAgent definition does not match the service captured by the app.",
+     );
+   }
++}
++
++async function decodeCapturedLaunchAgentPlist(contents: Buffer, label: string) {
+   const plist = await decodeLaunchdPlistMetadata(contents, 5_000);
+   if (plist?.Label !== label) {
+     throw new Error(
+       "The selected LaunchAgent label does not match the service captured by the app.",
+     );
+   }
+-  return { label, plistPath, plist };
++  return plist;
++}
++
++export async function readCapturedLaunchAgentDefinition(
++  env: GatewayServiceEnv,
++  expectedDefinition: string,
++) {
++  const label = resolveLaunchAgentLabel(env);
++  const plistPath = resolveLaunchAgentPlistPath(env);
++  const { contents, digest } = await readLaunchAgentFileCapture(plistPath);
++  assertCapturedDigest(digest, expectedDefinition);
++  return { label, plistPath, plist: await decodeCapturedLaunchAgentPlist(contents, label) };
++}
++
++async function assertLaunchAgentAbsent(label: string) {
++  await assertNoSystemLaunchDaemonOwnership(label);
++  if (!(await isLaunchAgentBootedOutForReplacement(label))) {
++    throw new Error(`Cannot confirm that the captured LaunchAgent ${label} is booted out.`);
++  }
+ }
+ 
+ export async function assertCapturedLaunchAgentAbsent(
+@@ -278,15 +299,55 @@ export async function assertCapturedLaunchAgentAbsent(
+   expectedDefinition: string,
+ ) {
+   const captured = await readCapturedLaunchAgentDefinition(env, expectedDefinition);
+-  await assertNoSystemLaunchDaemonOwnership(captured.label);
+-  if (!(await isLaunchAgentBootedOutForReplacement(captured.label))) {
+-    throw new Error(
+-      `Cannot confirm that the captured LaunchAgent ${captured.label} is booted out.`,
+-    );
+-  }
++  await assertLaunchAgentAbsent(captured.label);
+   return captured;
+ }
+ 
++export async function assertCapturedLaunchAgentStartable(
++  env: GatewayServiceEnv,
++  expectedDefinition: string,
++) {
++  const label = resolveLaunchAgentLabel(env);
++  const plistPath = resolveLaunchAgentPlistPath(env);
++  const { contents, digest: plistHex } = await readLaunchAgentFileCapture(plistPath);
++  const plist = await decodeCapturedLaunchAgentPlist(contents, label);
++  const args = plist.ProgramArguments;
++  if (
++    !isStringArray(args) ||
++    !args[0] ||
++    (plist.Program !== undefined && plist.Program !== args[0])
++  ) {
++    throw new Error("Cannot verify the captured LaunchAgent command.");
++  }
++  const { expectedEnvironmentFilePath, expectedEnvironmentWrapperPath } =
++    resolveLaunchAgentEnvironmentReadOptions(env, label);
++  const layout = resolveGeneratedEnvWrapperLayout(args, {
++    expectedEnvironmentFilePath,
++    expectedEnvironmentWrapperPath,
++  });
++  if (!layout) {
++    const executable = args[0] === LAUNCH_AGENT_ENV_WRAPPER_SHELL ? args[1] : args[0];
++    if (executable && path.basename(executable) === path.basename(expectedEnvironmentWrapperPath)) {
++      throw new Error("Cannot verify the captured LaunchAgent environment wrapper.");
++    }
++    assertCapturedDigest(plistHex, expectedDefinition);
++  }
++  await assertLaunchAgentAbsent(label);
++  const currentPlist = await readLaunchAgentFileCapture(plistPath);
++  assertCapturedDigest(currentPlist.digest, plistHex);
++  if (layout) {
++    const [environment, wrapper] = await Promise.all([
++      readLaunchAgentFileCapture(layout.envFilePath),
++      readLaunchAgentFileCapture(args[layout.commandStartIndex - 2]!),
++    ]);
++    const digest = createHash("sha256")
++      .update(`${plistHex}:${environment.digest}:${wrapper.digest}`)
++      .digest("hex");
++    assertCapturedDigest(digest, expectedDefinition);
++  }
++  return { label, plistPath };
++}
++
+ export async function readCapturedLaunchAgentStopState(
+   env: GatewayServiceEnv,
+   expectedDefinition: string,
+diff --git a/src/daemon/launchd-service-membership.test.ts b/src/daemon/launchd-service-membership.test.ts
+index b27bedda8827d8c393a821c9d54599e954324d32..4196cc0efa98e1cf9f61d24cd2f9ae31f3ad0d71 100644
+--- a/src/daemon/launchd-service-membership.test.ts
++++ b/src/daemon/launchd-service-membership.test.ts
+@@ -5,7 +5,9 @@ import { PassThrough } from "node:stream";
+ import { expectDefined } from "@openclaw/normalization-core";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { withEnvAsync } from "../test-utils/env.js";
++import { mockProcessPlatform } from "../test-utils/vitest-spies.js";
+ import { GATEWAY_SERVICE_KIND, GATEWAY_SERVICE_MARKER } from "./constants.js";
++import { execFileUtf8 } from "./exec-file.js";
+ import {
+   ENV,
+   DOMAIN,
+@@ -56,6 +58,9 @@ const control = (overrides?: Parameters<typeof launchAgentControlFixture>[1]) =>
+ it.each(["matching", "other executable", "other label", "changed plist", "absent"])(
+   "stops only the captured app definition: %s",
+   async (scenario) => {
++    mockProcessPlatform("darwin");
++    const native = vi.mocked(execFileUtf8);
++    native.mockClear();
+     const label = "ai.openclaw.gateway";
+     const env = {
+       ...ENV,
+@@ -99,6 +104,13 @@ it.each(["matching", "other executable", "other label", "changed plist", "absent
+     expect(state.launchctlCalls.filter(([action]) => action === "bootout")).toEqual(
+       scenario === "matching" ? [["bootout", SERVICE_ID]] : [],
+     );
++    const controlCalls = native.mock.calls.filter(
++      ([, [action]]) => action === "print" || action === "bootout",
++    );
++    expect(controlCalls.length).toBeGreaterThan(0);
++    for (const [executable] of controlCalls) {
++      expect(executable).toBe("/bin/launchctl");
++    }
+     expect(cleanStaleGatewayProcessesSync).not.toHaveBeenCalled();
+   },
+ );
+@@ -162,30 +174,25 @@ describe("launchd runtime state", () => {
+   it.runIf(process.platform === "darwin").each(["runtime", "enabled"] as const)(
+     "bounds the %s read by the supplied deadline when launchctl blocks",
+     async (read) => {
+-      const realFs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+-      const tempDir = await realFs.mkdtemp(`${process.env.TMPDIR ?? "/tmp"}/openclaw-launchd-`);
+-      await realFs.writeFile(`${tempDir}/launchctl`, "#!/bin/sh\nexec /bin/sleep 2\n", {
+-        mode: 0o755,
+-      });
+-      state.realExecFile = true;
+-
+-      try {
+-        await withEnvAsync({ PATH: `${tempDir}:${process.env.PATH ?? ""}` }, async () => {
++      const actual = await vi.importActual<typeof import("./exec-file.js")>("./exec-file.js");
++      await vi.mocked(execFileUtf8).withImplementation(
++        (file, _args, options) => {
++          expect(file).toBe("/bin/launchctl");
++          return actual.execFileUtf8("/bin/sleep", ["2"], options);
++        },
++        async () => {
+           const startedAt = Date.now();
+           if (read === "enabled") {
+-            await expect(
+-              isLaunchAgentEnabled({ env: { HOME: tempDir }, timeoutMs: 100 }),
+-            ).rejects.toThrow("launchctl print-disabled failed");
++            await expect(isLaunchAgentEnabled({ env: ENV, timeoutMs: 100 })).rejects.toThrow(
++              "launchctl print-disabled failed",
++            );
+           } else {
+-            const runtime = await readLaunchAgentRuntime({ HOME: tempDir }, { timeoutMs: 100 });
++            const runtime = await readLaunchAgentRuntime(ENV, { timeoutMs: 100 });
+             expect(runtime.status).toBe("unknown");
+           }
+           expect(Date.now() - startedAt).toBeLessThan(1_000);
+-        });
+-      } finally {
+-        state.realExecFile = false;
+-        await realFs.rm(tempDir, { recursive: true, force: true });
+-      }
++        },
++      );
+     },
+   );
+ 
+diff --git a/src/daemon/launchd-state.test-support.ts b/src/daemon/launchd-state.test-support.ts
+index 25c27e0bb9bc0dbfc36ed59ef0a29179f20a7f59..0d24c7c9afdb77abf41e1d40eedce8f1d6ab47c5 100644
+--- a/src/daemon/launchd-state.test-support.ts
++++ b/src/daemon/launchd-state.test-support.ts
+@@ -37,7 +37,6 @@ const launchdTestState = vi.hoisted(() => ({
+   fileModes: new Map<string, number>(),
+   fileWrites: [] as Array<{ path: string }>,
+   cleanupProtectedPids: [] as Array<number | undefined>,
+-  realExecFile: false,
+ }));
+ 
+ export { launchdTestState };
+diff --git a/src/infra/update-managed-service-handoff-command.test-support.ts b/src/infra/update-managed-service-handoff-command.test-support.ts
+index 744ebd8522a197d21c64e0b1ffe6cdb2890e91ec..2457ac52c7ec55f107a45ce9116dda1ea8b1a028 100644
+--- a/src/infra/update-managed-service-handoff-command.test-support.ts
++++ b/src/infra/update-managed-service-handoff-command.test-support.ts
+@@ -144,6 +144,13 @@ export function createManagedServiceCommandFixture(params: {
+         `void (async () => {`,
+         ...(checksServiceIdentity
+           ? [
++              `const children = require("node:child_process"), spawn = children.spawn;`,
++              `children.spawn = (file, args, options) => {`,
++              `  if (file !== "/bin/launchctl") return spawn(file, args, options);`,
++              `  if (args[0] !== "print") throw new Error("Unexpected launchd mutation in recovery identity fixture");`,
++              `  return spawn(${JSON.stringify(path.join(root, "launchctl"))}, args, options);`,
++              `};`,
++              `require("node:module").syncBuiltinESMExports();`,
+               `const { register } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm/api")).href)});`,
+               // The recovery command runs from the helper's temp dir; name the repo tsconfig for path aliases.
+               `register({ tsconfig: ${JSON.stringify(fileURLToPath(new URL("../../tsconfig.json", import.meta.url)))} });`,

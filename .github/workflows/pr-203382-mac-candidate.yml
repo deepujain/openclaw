@@ -1,0 +1,356 @@
+name: Mac Gateway upgrade proof for 203382
+on:
+  push:
+    branches: [proof/pr-203382-r3-cd7baef2a9a6-dad96b4bcbeb]
+permissions: {}
+jobs:
+  focused:
+    name: Gateway proof (${{ matrix.lane }})
+    if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.run_attempt == '1' && github.event.created && !github.event.deleted && github.event.repository.fork && !github.event.repository.private
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [focused]
+    runs-on: macos-26
+    timeout-minutes: 145
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify full Xcode, Swift and macOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$(uname -m)" = arm64
+          printf 'run=%s attempt=%s control=%s image=%s (%s)\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          sw_vers
+          min_version() { awk -v ver="$1" -v major="$2" -v minor="$3" 'BEGIN {if (split(ver,v,".") < 2 || v[1]!~/^[0-9]+$/ || v[2]!~/^[0-9]+$/) exit 1; exit !(v[1]+0 > major || (v[1]+0 == major && v[2]+0 >= minor))}'; }
+          min_version "$(sw_vers -productVersion)" 26 2
+          for developer in "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
+            [[ "$developer" == *.app/Contents/Developer && -x "$developer/usr/bin/xcodebuild" ]] || continue
+            export DEVELOPER_DIR="$developer"
+            xcode=$(xcodebuild -version) || continue
+            sdk=$(xcrun --sdk macosx --show-sdk-version) || continue
+            swift=$(xcrun swift --version) || continue
+            min_version "$(awk '/^Xcode /{print $2;exit}' <<< "$xcode")" 26 4 || continue
+            min_version "$sdk" 26 2 || continue
+            min_version "$(sed -nE 's/.*Swift version ([0-9]+\.[0-9]+).*/\1/p' <<< "$swift" | head -1)" 6 3 || continue
+            printf 'developer=%s\n%s\nmacOS SDK %s\n%s\n' "$developer" "$xcode" "$sdk" "$swift"
+            printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+            exit 0
+          done
+          echo 'No full Xcode with Xcode >=26.4, Swift >=6.3 and macOS SDK >=26.2 was usable.' >&2
+          exit 1
+      - name: Run a one-shot LaunchAgent in the disposable GUI domain
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          domain="gui/$(id -u)"
+          label="org.example.pr203382.probe.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          dir=$(mktemp -d "$RUNNER_TEMP/pr203382.XXXXXXXX")
+          launchctl print "$domain" >/dev/null
+          if launchctl print "$domain/$label" >/dev/null 2>&1; then echo 'Probe label already in use.' >&2; exit 1; fi
+          plist="$dir/probe.plist"
+          plutil -create xml1 "$plist"
+          plutil -insert Label -string "$label" "$plist"
+          plutil -insert ProgramArguments -array "$plist"
+          plutil -insert ProgramArguments.0 -string /usr/bin/touch "$plist"
+          plutil -insert ProgramArguments.1 -string "$dir/ran" "$plist"
+          plutil -insert RunAtLoad -bool true "$plist"
+          launchctl bootstrap "$domain" "$plist"
+          trap 'launchctl bootout "$domain/$label"' EXIT
+          for attempt in {1..20}; do [[ ! -f "$dir/ran" ]] || break; sleep 0.25; done
+          test -f "$dir/ran" || { echo 'LaunchAgent did not run the marker command.' >&2; exit 1; }
+          launchctl bootout "$domain/$label"
+          trap - EXIT
+          if launchctl print "$domain/$label" >/dev/null 2>&1; then echo 'Probe label still registered.' >&2; exit 1; fi
+          echo 'The disposable GUI domain bootstrapped, ran and removed the one-shot LaunchAgent.'
+      - name: Read the pinned proof harness without checkout credentials
+        env:
+          PROOF_LANE: ${{ matrix.lane }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$WORKFLOW_SHA"
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          git init -q --template=
+          git -c credential.helper= fetch -q --depth=2 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach "$GITHUB_SHA"
+          bash bootstrap.sh
+      - name: Install pinned Node, pnpm and Bun outside the source tree
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/gateway-proof"
+          nodedist=node-v24.22.1-darwin-arm64
+          url=https://nodejs.org/dist/v24.22.1
+          curl -fsSL --retry 2 "$url/$nodedist.tar.gz" -o "$nodedist.tar.gz"
+          curl -fsSL --retry 2 "$url/SHASUMS256.txt" -o node.sha256
+          awk -v tar="$nodedist.tar.gz" '$2 == tar {print; n++} END{if (n!=1) exit 1}' node.sha256 > node.check
+          shasum -a 256 -c node.check
+          tar -xzf "$nodedist.tar.gz"
+          export PATH="$PWD/$nodedist/bin:$PATH"
+          npm install --prefix "$PWD/tools" --no-fund --no-audit pnpm@12.15.0 bun@1.4.4
+          export PATH="$PWD/tools/node_modules/.bin:$PATH"
+          test "$(node -v)" = v24.22.1
+          test "$(pnpm -v)" = 12.15.0
+          test "$(bun -v)" = 1.4.4
+          printf '%s\n' "$PWD/$nodedist/bin" "$PWD/tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Exercise the verified source in disposable state
+        env:
+          PROOF_LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          unset SSH_AUTH_SOCK
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${SSH_AUTH_SOCK:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          cd "$CANDIDATE"
+          /usr/bin/env -i PATH="$PATH" HOME="$HOME" USER="$USER" LOGNAME="$USER" TMPDIR="$TMPDIR" LANG=en_US.UTF-8 CI=true GITHUB_ACTIONS=true RUNNER_OS=macOS RUNNER_ENVIRONMENT=github-hosted RUNNER_TEMP="$RUNNER_TEMP" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" PROOF_LANE="$PROOF_LANE" DEVELOPER_DIR="$DEVELOPER_DIR" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 CANDIDATE_ZIP_SHA256="${PACKAGE_SHA256:-}" BEFORE="$BEFORE" CANDIDATE="$CANDIDATE" BASE="$BASE" PR_HEAD="$PR_HEAD" STABLE_TAG="$STABLE_TAG" FINAL_MESSAGE="$FINAL_MESSAGE" STABLE_ZIP="${STABLE_ZIP:-}" SCHEMA_ZIP="${SCHEMA_ZIP:-}" /bin/bash "$GITHUB_WORKSPACE/lanes.sh"
+  fresh:
+    outputs:
+      zip_sha256: ${{ steps.archive.outputs.sha256 }}
+    name: Gateway proof (${{ matrix.lane }})
+    if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.run_attempt == '1' && github.event.created && !github.event.deleted && github.event.repository.fork && !github.event.repository.private
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [fresh]
+    runs-on: macos-26
+    timeout-minutes: 145
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify full Xcode, Swift and macOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$(uname -m)" = arm64
+          printf 'run=%s attempt=%s control=%s image=%s (%s)\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          sw_vers
+          min_version() { awk -v ver="$1" -v major="$2" -v minor="$3" 'BEGIN {if (split(ver,v,".") < 2 || v[1]!~/^[0-9]+$/ || v[2]!~/^[0-9]+$/) exit 1; exit !(v[1]+0 > major || (v[1]+0 == major && v[2]+0 >= minor))}'; }
+          min_version "$(sw_vers -productVersion)" 26 2
+          for developer in "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
+            [[ "$developer" == *.app/Contents/Developer && -x "$developer/usr/bin/xcodebuild" ]] || continue
+            export DEVELOPER_DIR="$developer"
+            xcode=$(xcodebuild -version) || continue
+            sdk=$(xcrun --sdk macosx --show-sdk-version) || continue
+            swift=$(xcrun swift --version) || continue
+            min_version "$(awk '/^Xcode /{print $2;exit}' <<< "$xcode")" 26 4 || continue
+            min_version "$sdk" 26 2 || continue
+            min_version "$(sed -nE 's/.*Swift version ([0-9]+\.[0-9]+).*/\1/p' <<< "$swift" | head -1)" 6 3 || continue
+            printf 'developer=%s\n%s\nmacOS SDK %s\n%s\n' "$developer" "$xcode" "$sdk" "$swift"
+            printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+            exit 0
+          done
+          echo 'No full Xcode with Xcode >=26.4, Swift >=6.3 and macOS SDK >=26.2 was usable.' >&2
+          exit 1
+      - name: Run a one-shot LaunchAgent in the disposable GUI domain
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          domain="gui/$(id -u)"
+          label="org.example.pr203382.probe.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          dir=$(mktemp -d "$RUNNER_TEMP/pr203382.XXXXXXXX")
+          launchctl print "$domain" >/dev/null
+          if launchctl print "$domain/$label" >/dev/null 2>&1; then echo 'Probe label already in use.' >&2; exit 1; fi
+          plist="$dir/probe.plist"
+          plutil -create xml1 "$plist"
+          plutil -insert Label -string "$label" "$plist"
+          plutil -insert ProgramArguments -array "$plist"
+          plutil -insert ProgramArguments.0 -string /usr/bin/touch "$plist"
+          plutil -insert ProgramArguments.1 -string "$dir/ran" "$plist"
+          plutil -insert RunAtLoad -bool true "$plist"
+          launchctl bootstrap "$domain" "$plist"
+          trap 'launchctl bootout "$domain/$label"' EXIT
+          for attempt in {1..20}; do [[ ! -f "$dir/ran" ]] || break; sleep 0.25; done
+          test -f "$dir/ran" || { echo 'LaunchAgent did not run the marker command.' >&2; exit 1; }
+          launchctl bootout "$domain/$label"
+          trap - EXIT
+          if launchctl print "$domain/$label" >/dev/null 2>&1; then echo 'Probe label still registered.' >&2; exit 1; fi
+          echo 'The disposable GUI domain bootstrapped, ran and removed the one-shot LaunchAgent.'
+      - name: Read the pinned proof harness without checkout credentials
+        env:
+          PROOF_LANE: ${{ matrix.lane }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$WORKFLOW_SHA"
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          git init -q --template=
+          git -c credential.helper= fetch -q --depth=2 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach "$GITHUB_SHA"
+          bash bootstrap.sh
+      - name: Install pinned Node, pnpm and Bun outside the source tree
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/gateway-proof"
+          nodedist=node-v24.22.1-darwin-arm64
+          url=https://nodejs.org/dist/v24.22.1
+          curl -fsSL --retry 2 "$url/$nodedist.tar.gz" -o "$nodedist.tar.gz"
+          curl -fsSL --retry 2 "$url/SHASUMS256.txt" -o node.sha256
+          awk -v tar="$nodedist.tar.gz" '$2 == tar {print; n++} END{if (n!=1) exit 1}' node.sha256 > node.check
+          shasum -a 256 -c node.check
+          tar -xzf "$nodedist.tar.gz"
+          export PATH="$PWD/$nodedist/bin:$PATH"
+          npm install --prefix "$PWD/tools" --no-fund --no-audit pnpm@12.15.0 bun@1.4.4
+          export PATH="$PWD/tools/node_modules/.bin:$PATH"
+          test "$(node -v)" = v24.22.1
+          test "$(pnpm -v)" = 12.15.0
+          test "$(bun -v)" = 1.4.4
+          printf '%s\n' "$PWD/$nodedist/bin" "$PWD/tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Stage the public arm64 runtime required by the packager
+        if: matrix.lane != 'focused'
+        run: |
+          set -euo pipefail
+          tag=openclaw-v1.4.4-20261026-191755ec11-webkit-b82bc917e9
+          asset=bun-darwin-aarch64.zip
+          checksum=d2fe652e031b44f9971c8184ae688f24f06b885a7f22bf082b15cb6ab524de51
+          cache="$CANDIDATE/.cache/openclaw-bun/$tag"
+          test ! -e "$cache"
+          mkdir -p "$cache"; cd "$cache"
+          for file in manifest.json SHA256SUMS "$asset"; do
+            curl -fsSL --retry 2 "https://github.com/openclaw/bun/releases/download/$tag/$file" -o "$file"
+          done
+          printf '%s  %s\n' "$checksum" "$asset" | shasum -a 256 -c -
+      - name: Exercise the verified source in disposable state
+        env:
+          PROOF_LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          unset SSH_AUTH_SOCK
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${SSH_AUTH_SOCK:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          cd "$CANDIDATE"
+          /usr/bin/env -i PATH="$PATH" HOME="$HOME" USER="$USER" LOGNAME="$USER" TMPDIR="$TMPDIR" LANG=en_US.UTF-8 CI=true GITHUB_ACTIONS=true RUNNER_OS=macOS RUNNER_ENVIRONMENT=github-hosted RUNNER_TEMP="$RUNNER_TEMP" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" PROOF_LANE="$PROOF_LANE" DEVELOPER_DIR="$DEVELOPER_DIR" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 CANDIDATE_ZIP_SHA256="${PACKAGE_SHA256:-}" BEFORE="$BEFORE" CANDIDATE="$CANDIDATE" BASE="$BASE" PR_HEAD="$PR_HEAD" STABLE_TAG="$STABLE_TAG" FINAL_MESSAGE="$FINAL_MESSAGE" STABLE_ZIP="${STABLE_ZIP:-}" SCHEMA_ZIP="${SCHEMA_ZIP:-}" /bin/bash "$GITHUB_WORKSPACE/lanes.sh"
+      - name: Bind the archive that passed fresh to the upgrade jobs
+        id: archive
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/package-203382/OpenClaw.zip"
+          test -s "$file" && test ! -L "$file"
+          digest=$(shasum -a 256 "$file" | cut -d' ' -f1)
+          test "$digest" = "$(cat "$RUNNER_TEMP/fresh-verified.sha256")"
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Retain only the fresh-tested app zip for this run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-app-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package-203382/OpenClaw.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+  upgrade:
+    needs: [focused, fresh]
+    name: Gateway proof (${{ matrix.lane }})
+    if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.run_attempt == '1' && github.event.created && !github.event.deleted && github.event.repository.fork && !github.event.repository.private
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [schema, stable]
+    runs-on: macos-26
+    timeout-minutes: 145
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify full Xcode, Swift and macOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$(uname -m)" = arm64
+          printf 'run=%s attempt=%s control=%s image=%s (%s)\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          sw_vers
+          min_version() { awk -v ver="$1" -v major="$2" -v minor="$3" 'BEGIN {if (split(ver,v,".") < 2 || v[1]!~/^[0-9]+$/ || v[2]!~/^[0-9]+$/) exit 1; exit !(v[1]+0 > major || (v[1]+0 == major && v[2]+0 >= minor))}'; }
+          min_version "$(sw_vers -productVersion)" 26 2
+          for developer in "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
+            [[ "$developer" == *.app/Contents/Developer && -x "$developer/usr/bin/xcodebuild" ]] || continue
+            export DEVELOPER_DIR="$developer"
+            xcode=$(xcodebuild -version) || continue
+            sdk=$(xcrun --sdk macosx --show-sdk-version) || continue
+            swift=$(xcrun swift --version) || continue
+            min_version "$(awk '/^Xcode /{print $2;exit}' <<< "$xcode")" 26 4 || continue
+            min_version "$sdk" 26 2 || continue
+            min_version "$(sed -nE 's/.*Swift version ([0-9]+\.[0-9]+).*/\1/p' <<< "$swift" | head -1)" 6 3 || continue
+            printf 'developer=%s\n%s\nmacOS SDK %s\n%s\n' "$developer" "$xcode" "$sdk" "$swift"
+            printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+            exit 0
+          done
+          echo 'No full Xcode with Xcode >=26.4, Swift >=6.3 and macOS SDK >=26.2 was usable.' >&2
+          exit 1
+      - name: Run a one-shot LaunchAgent in the disposable GUI domain
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          domain="gui/$(id -u)"
+          label="org.example.pr203382.probe.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          dir=$(mktemp -d "$RUNNER_TEMP/pr203382.XXXXXXXX")
+          launchctl print "$domain" >/dev/null
+          if launchctl print "$domain/$label" >/dev/null 2>&1; then echo 'Probe label already in use.' >&2; exit 1; fi
+          plist="$dir/probe.plist"
+          plutil -create xml1 "$plist"
+          plutil -insert Label -string "$label" "$plist"
+          plutil -insert ProgramArguments -array "$plist"
+          plutil -insert ProgramArguments.0 -string /usr/bin/touch "$plist"
+          plutil -insert ProgramArguments.1 -string "$dir/ran" "$plist"
+          plutil -insert RunAtLoad -bool true "$plist"
+          launchctl bootstrap "$domain" "$plist"
+          trap 'launchctl bootout "$domain/$label"' EXIT
+          for attempt in {1..20}; do [[ ! -f "$dir/ran" ]] || break; sleep 0.25; done
+          test -f "$dir/ran" || { echo 'LaunchAgent did not run the marker command.' >&2; exit 1; }
+          launchctl bootout "$domain/$label"
+          trap - EXIT
+          if launchctl print "$domain/$label" >/dev/null 2>&1; then echo 'Probe label still registered.' >&2; exit 1; fi
+          echo 'The disposable GUI domain bootstrapped, ran and removed the one-shot LaunchAgent.'
+      - name: Read the pinned proof harness without checkout credentials
+        env:
+          PROOF_LANE: ${{ matrix.lane }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$WORKFLOW_SHA"
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          git init -q --template=
+          git -c credential.helper= fetch -q --depth=2 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach "$GITHUB_SHA"
+          bash bootstrap.sh
+      - name: Stage checksum-pinned public Mac release bundles
+        if: matrix.lane == 'schema' || matrix.lane == 'stable'
+        env:
+          PROOF_LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/gateway-proof"
+          case "$PROOF_LANE" in
+            schema) version=2026.11.4; key=SCHEMA_ZIP; checksum=a33796869e74a33eded9661935b6fb23f3458de88644102211891414f026aa14;;
+            stable) version=2026.11.11; key=STABLE_ZIP; checksum=17e32ff319bcb952b9038381052e168b10bb07d26b28e9228f6a03c5969d7329;;
+            *) exit 1;;
+          esac
+          file="OpenClaw-$version-arm64.zip"
+          curl -fsSL --retry 2 "https://github.com/openclaw/openclaw/releases/download/v$version/$file" -o "$file"
+          printf '%s  %s\n' "$checksum" "$file" | shasum -a 256 -c -
+          printf '%s=%s\n' "$key" "$PWD/$file" >> "$GITHUB_ENV"
+      - name: Receive the fresh-tested archive from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-app-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package-203382
+      - name: Exercise the verified source in disposable state
+        env:
+          PACKAGE_SHA256: ${{ needs.fresh.outputs.zip_sha256 }}
+          PROOF_LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          unset SSH_AUTH_SOCK
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${SSH_AUTH_SOCK:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          cd "$CANDIDATE"
+          /usr/bin/env -i PATH="$PATH" HOME="$HOME" USER="$USER" LOGNAME="$USER" TMPDIR="$TMPDIR" LANG=en_US.UTF-8 CI=true GITHUB_ACTIONS=true RUNNER_OS=macOS RUNNER_ENVIRONMENT=github-hosted RUNNER_TEMP="$RUNNER_TEMP" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" PROOF_LANE="$PROOF_LANE" DEVELOPER_DIR="$DEVELOPER_DIR" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 CANDIDATE_ZIP_SHA256="${PACKAGE_SHA256:-}" BEFORE="$BEFORE" CANDIDATE="$CANDIDATE" BASE="$BASE" PR_HEAD="$PR_HEAD" STABLE_TAG="$STABLE_TAG" FINAL_MESSAGE="$FINAL_MESSAGE" STABLE_ZIP="${STABLE_ZIP:-}" SCHEMA_ZIP="${SCHEMA_ZIP:-}" /bin/bash "$GITHUB_WORKSPACE/lanes.sh"
