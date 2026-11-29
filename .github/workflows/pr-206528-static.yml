@@ -1,52 +1,102 @@
-name: Attachment recovery static proof
+name: Attachment recovery exact-tree qualification
 on:
   push:
-    branches: [proof/pr-206528-integrated-ca0a3d943ffb]
+    branches: [proof/pr-206528-integrated-ca0a3d943ffb-recovery1]
 permissions: {}
 jobs:
-  static:
+  qualify:
     if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.event.created && !github.event.deleted && github.event.repository.fork && !github.event.repository.private
-    name: Attachment recovery (static checks and staged hook)
+    name: Attachment recovery (${{ matrix.lane }})
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [checks, package]
     steps:
-      - name: Read the immutable proof control without credentials
-        shell: bash
+      - name: Verify the proof control
         env:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
-          test "$GITHUB_SHA" = "$WORKFLOW_SHA"
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$GITHUB_REF" = refs/heads/proof/pr-206528-integrated-ca0a3d943ffb
+          test "$GITHUB_SHA" = "$WORKFLOW_SHA"
+          test "$GITHUB_REF" = refs/heads/proof/pr-206528-integrated-ca0a3d943ffb-recovery1
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
           git init -q --template= "$RUNNER_TEMP/proof-git"
-          git -C "$RUNNER_TEMP/proof-git" -c credential.helper= fetch --depth=1 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
+          git -C "$RUNNER_TEMP/proof-git" -c credential.helper= fetch -q --depth=1 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
           test "$(git -C "$RUNNER_TEMP/proof-git" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
           mkdir "$RUNNER_TEMP/control"
           git -C "$RUNNER_TEMP/proof-git" archive "$GITHUB_SHA" | tar -x -C "$RUNNER_TEMP/control"
-          printf 'run=%s control=%s ref=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$GITHUB_REF"
-      - name: Prepare a disposable uncredentialed container
-        shell: bash
+          printf 'control=%s ref=%s\n' "$GITHUB_SHA" "$GITHUB_REF"
+      - name: Start a disposable secretless container
         run: |
           set -euo pipefail
-          docker build -t pr-206528-proof - < "$RUNNER_TEMP/control/Dockerfile"
+          docker build -t attachment-proof - < "$RUNNER_TEMP/control/Dockerfile"
           docker network create --opt com.docker.network.bridge.name=br-proof206528 proof206528
           sudo iptables -I INPUT -i br-proof206528 -j REJECT
           for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 168.63.129.16/32; do
             sudo iptables -I DOCKER-USER -i br-proof206528 -d "$cidr" -j REJECT
           done
+          test "$(docker network inspect proof206528 --format '{{.EnableIPv6}}')" = false
+          mem=$(awk '/MemTotal:/ {print int($2/1024)-2048}' /proc/meminfo)
+          cpus=$(( $(nproc) - 1 ))
+          test "$mem" -ge 4096
+          test "$cpus" -ge 1
           install -m 0777 -d "$RUNNER_TEMP/proof-output"
-      - name: Verify the source tree and exercise it
-        shell: bash
-        env:
-          LANE: static
-        run: |
-          set -euo pipefail
-          stop=$(openssl rand -hex 32)
-          echo "::stop-commands::$stop"
-          trap 'echo "::$stop::"' EXIT
-          docker run --rm --init --network proof206528 --cap-drop ALL --security-opt no-new-privileges --shm-size=1g \
+          docker run -d --name proof --init --network proof206528 --cap-drop ALL --security-opt no-new-privileges --shm-size=1g --memory "${mem}m" --memory-swap "${mem}m" --cpus "$cpus" --pids-limit 2048 \
             --mount "type=bind,src=$RUNNER_TEMP/control,dst=/control,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/proof-output,dst=/output" \
-            pr-206528-proof bash /control/qualify.sh "$LANE"
+            attachment-proof sleep infinity
+          df -h "$RUNNER_TEMP" /var/lib/docker
+          printf 'container budget: %s MiB, %s CPUs\n' "$mem" "$cpus"
+      - name: Bind the staged tree to its base
+        run: bash "$RUNNER_TEMP/control/run-step.sh" prepare
+      - name: Install the pinned dependencies
+        id: install
+        if: matrix.lane == 'checks'
+        run: bash "$RUNNER_TEMP/control/run-step.sh" install
+      - name: Reproduce the missing export guidance on the base
+        if: matrix.lane == 'checks'
+        run: bash "$RUNNER_TEMP/control/run-step.sh" base
+      - name: Exercise the fixed public loaders, store, reply, terminal and chat UI
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/control/run-step.sh" focused
+      - name: Check Doctor deprecation registry
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/control/run-step.sh" doctor
+      - name: Check dead exports
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/control/run-step.sh" exports
+      - name: Check database worker ratchet
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/control/run-step.sh" ratchet
+      - name: Run the staged pre-commit hook and verify it preserves the tree
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/control/run-step.sh" hook
+      - name: Check format, lint and types for the changed paths
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/control/run-step.sh" changed
+      - name: Build and exercise the installed SDK, Gateway and browser upgrade
+        if: matrix.lane == 'package'
+        run: bash "$RUNNER_TEMP/control/run-step.sh" package
+      - name: Select only the synthetic chat screenshots
+        if: success() && matrix.lane == 'package'
+        run: |
+          set -euo pipefail
+          docker stop proof
+          sudo install -d -o 1000 -g 1000 -m 0755 "$RUNNER_TEMP/approved-png"
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m \
+            --mount "type=bind,src=$RUNNER_TEMP/control,dst=/control,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/proof-output,dst=/input,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/approved-png,dst=/output" \
+            attachment-proof /usr/bin/python3 -I /control/collect.py /input /output
+          sha256sum "$RUNNER_TEMP/approved-png/"*.png
+      - name: Save the synthetic chat screenshots
+        if: success() && matrix.lane == 'package'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: attachment-recovery-ca0a3d943ffb
+          path: ${{ runner.temp }}/approved-png/*.png
+          if-no-files-found: error
+          retention-days: 7
