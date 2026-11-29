@@ -1,0 +1,297 @@
+name: PR 203382 frozen runtime asset differential
+on:
+  push:
+    branches: [proof/pr-203382-r4-runtime-assets-dad96b4bcbeb]
+permissions: {}
+jobs:
+  diagnostic:
+    if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.run_attempt == '1' && github.event.created && !github.event.deleted && github.event.repository.fork && !github.event.repository.private && github.ref == 'refs/heads/proof/pr-203382-r4-runtime-assets-dad96b4bcbeb'
+    runs-on: macos-26
+    timeout-minutes: 145
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify full Xcode, Swift and macOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$(uname -m)" = arm64
+          printf 'run=%s attempt=%s control=%s image=%s (%s)\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          sw_vers
+          min_version() { awk -v ver="$1" -v major="$2" -v minor="$3" 'BEGIN {if (split(ver,v,".") < 2 || v[1]!~/^[0-9]+$/ || v[2]!~/^[0-9]+$/) exit 1; exit !(v[1]+0 > major || (v[1]+0 == major && v[2]+0 >= minor))}'; }
+          min_version "$(sw_vers -productVersion)" 26 2
+          for developer in "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
+            [[ "$developer" == *.app/Contents/Developer && -x "$developer/usr/bin/xcodebuild" ]] || continue
+            export DEVELOPER_DIR="$developer"
+            xcode=$(xcodebuild -version) || continue
+            sdk=$(xcrun --sdk macosx --show-sdk-version) || continue
+            swift=$(xcrun swift --version) || continue
+            min_version "$(awk '/^Xcode /{print $2;exit}' <<< "$xcode")" 26 4 || continue
+            min_version "$sdk" 26 2 || continue
+            min_version "$(sed -nE 's/.*Swift version ([0-9]+\.[0-9]+).*/\1/p' <<< "$swift" | head -1)" 6 3 || continue
+            printf 'developer=%s\n%s\nmacOS SDK %s\n%s\n' "$developer" "$xcode" "$sdk" "$swift"
+            printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+            exit 0
+          done
+          echo 'No full Xcode with Xcode >=26.4, Swift >=6.3 and macOS SDK >=26.2 was usable.' >&2
+          exit 1
+      - name: Run a one-shot LaunchAgent in the disposable GUI domain
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          domain="gui/$(id -u)"
+          label="org.example.pr203382.probe.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          dir=$(mktemp -d "$RUNNER_TEMP/pr203382.XXXXXXXX")
+          launchctl print "$domain" >/dev/null
+          if launchctl print "$domain/$label" >/dev/null 2>&1; then echo 'Probe label already in use.' >&2; exit 1; fi
+          plist="$dir/probe.plist"
+          plutil -create xml1 "$plist"
+          plutil -insert Label -string "$label" "$plist"
+          plutil -insert ProgramArguments -array "$plist"
+          plutil -insert ProgramArguments.0 -string /usr/bin/touch "$plist"
+          plutil -insert ProgramArguments.1 -string "$dir/ran" "$plist"
+          plutil -insert RunAtLoad -bool true "$plist"
+          launchctl bootstrap "$domain" "$plist"
+          trap 'launchctl bootout "$domain/$label"' EXIT
+          for attempt in {1..20}; do [[ ! -f "$dir/ran" ]] || break; sleep 0.25; done
+          test -f "$dir/ran" || { echo 'LaunchAgent did not run the marker command.' >&2; exit 1; }
+          launchctl bootout "$domain/$label"
+          trap - EXIT
+          if launchctl print "$domain/$label" >/dev/null 2>&1; then echo 'Probe label still registered.' >&2; exit 1; fi
+          echo 'The disposable GUI domain bootstrapped, ran and removed the one-shot LaunchAgent.'
+      - name: Reconstruct the prior control inputs, not the triggering branch
+        env:
+          PRIOR_CONTROL: f3c170f62c875eb8d98a9b13c4448aeb72a50e06
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$GITHUB_SHA" = "$WORKFLOW_SHA"
+          for file in .git-credentials .netrc .config/gh/hosts.yml .aws/credentials .ssh/id_ed25519 .ssh/id_rsa; do
+            [[ ! -e "$HOME/$file" && ! -L "$HOME/$file" ]]
+          done
+          if [[ -f "$HOME/.npmrc" ]] && grep -Eiq '(_auth|password|token|username)' "$HOME/.npmrc"; then exit 2; fi
+          /usr/bin/security find-identity -v -p codesigning | grep -Eq '^[[:space:]]*0 valid identities found[[:space:]]*$'
+          mkdir "$RUNNER_TEMP/prior-home"
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$RUNNER_TEMP/prior-home" \
+            RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_ACTOR="$GITHUB_ACTOR" GITHUB_WORKSPACE="$PWD" \
+            GITHUB_ENV=/dev/null PROOF_LANE=focused PRIOR_CONTROL="$PRIOR_CONTROL" \
+            GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 \
+            /bin/bash -eu -o pipefail <<'CONTROL'
+          git init -q --template=
+          git -c credential.helper= fetch -q --depth=2 --no-tags https://github.com/deepujain/openclaw.git "$PRIOR_CONTROL"
+          test "$(git rev-parse FETCH_HEAD)" = "$PRIOR_CONTROL"
+          git checkout -q --detach "$PRIOR_CONTROL"
+          test "$(git show -s --format='%H %T %P' HEAD)" = "$PRIOR_CONTROL 1b6d0183a6ccaaeb4a15d404da7bd67e0cdb0591 d979384d64bccdb03bc2371a51819b6960931228"
+          test "$(shasum -a 256 < .github/workflows/pr-203382-mac-candidate.yml | cut -d' ' -f1)" = d7f5850de189856edc5f04a381a7b1762d3f628f177204578cd3fb4b30e09588
+          test "$(shasum -a 256 < bootstrap.sh | cut -d' ' -f1)" = cfca44c813a052948f7b637d7dccc4bc2b738236089dde2ab63bf5d16fe4b2bf
+          /bin/bash bootstrap.sh
+          CONTROL
+      - name: Install the prior pinned Node, pnpm and Bun outside the source tree
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/gateway-proof"
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$RUNNER_TEMP/prior-home" \
+            TMPDIR="$TMPDIR" USER="$USER" LOGNAME="$USER" CI=true DEVELOPER_DIR="$DEVELOPER_DIR" \
+            /bin/bash -eu -o pipefail <<'TOOLS'
+          nodedist=node-v24.22.1-darwin-arm64
+          url=https://nodejs.org/dist/v24.22.1
+          curl -fsSL --retry 2 "$url/$nodedist.tar.gz" -o "$nodedist.tar.gz"
+          curl -fsSL --retry 2 "$url/SHASUMS256.txt" -o node.sha256
+          awk -v tar="$nodedist.tar.gz" '$2 == tar {print; n++} END{if (n!=1) exit 1}' node.sha256 > node.check
+          shasum -a 256 -c node.check
+          tar -xzf "$nodedist.tar.gz"
+          export PATH="$PWD/$nodedist/bin:$PATH"
+          npm install --prefix "$PWD/tools" --no-fund --no-audit pnpm@12.15.0 bun@1.4.4 >/dev/null 2>&1
+          export PATH="$PWD/tools/node_modules/.bin:$PATH"
+          test "$(node -v)" = v24.22.1
+          test "$(pnpm -v)" = 12.15.0
+          test "$(bun -v)" = 1.4.4
+          TOOLS
+      - name: Compare the four independent frozen installs
+        id: compare
+        run: |
+          set -euo pipefail
+          umask 077
+          root=$(cd "$RUNNER_TEMP/gateway-proof" && pwd -P)
+          result=0
+          /usr/bin/env -i PATH="$root/tools/node_modules/.bin:$root/node-v24.22.1-darwin-arm64/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+            HOME="$RUNNER_TEMP/prior-home" USER="$USER" LOGNAME="$USER" DEVELOPER_DIR="$DEVELOPER_DIR" \
+            GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 \
+            LANG=en_US.UTF-8 NO_COLOR=1 CI=true GITHUB_ACTIONS=true RUNNER_OS=macOS RUNNER_ENVIRONMENT=github-hosted \
+            /usr/bin/python3 -I -B - "$root" <<'PY' || result=$?
+          import hashlib, os, re, stat, subprocess, sys, tempfile
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          base = 'cd7baef2a9a60705f71bcc38c3e16d2f370eba06'
+          trees = {'base': '944030a48581efd5dbea493df5a631f8c3e859dc', 'candidate': 'dad96b4bcbeb5b2c30f8625bb3db8efb017d27bf'}
+          assets = set('''runtime-process-bootstrap.generated.d.mts
+          runtime-process-bootstrap.generated.mjs
+          runtime-process-scripts.generated.d.mts
+          runtime-process-scripts.generated.mjs
+          scripts/lib/fs-safe-npm-cli-preload.generated.mjs
+          scripts/lib/package-cli-node-probe.generated.mjs
+          src/cli/update-cli/update-command-native-gate.generated.ts
+          src/gateway/mcp-app-standalone-host.generated.ts
+          src/gateway/repository-publication-restore.generated.worker.mjs
+          src/gateway/worker-environments/repository-node-requirement.generated.ts
+          src/gateway/worker-environments/workspace-manifest-script.generated.d.mts
+          src/gateway/worker-environments/workspace-manifest-script.generated.mjs
+          src/gateway/worker-environments/workspace-quiescence-acquire.generated.worker.mjs
+          src/gateway/worker-environments/workspace-quiescence-release.generated.worker.mjs
+          src/gateway/worker-environments/workspace-quiescence-renew.generated.worker.mjs
+          src/infra/bun-sqlite-library-probe.generated.ts
+          src/infra/daemon-runtime-probe.generated.mjs
+          src/infra/node-runtime-probe.generated.mjs
+          src/infra/update-state-sizes.generated.mjs
+          src/node-host/node-worker-publication-snapshot.generated.worker.mjs
+          src/node-host/node-worker-workspace-git-history.generated.worker.mjs
+          src/node-host/node-worker-workspace-manifest.generated.worker.mjs
+          src/shared/keyboard-shortcuts.generated.ts'''.splitlines())
+          pair = {'src/infra/daemon-runtime-probe.generated.mjs', 'runtime-process-scripts.generated.mjs'}
+          size_asset = 'src/infra/update-state-sizes.generated.mjs'
+          layouts = ('hoisted', 'isolated')
+          sha = lambda data: hashlib.sha256(data).hexdigest()
+          def require(ok, reason):
+              if not ok: raise ValueError(reason)
+          def git(cwd, *args):
+              return subprocess.run(['/usr/bin/git', *args], cwd=cwd,
+                                    check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+          def snapshot(repo):
+              result = {}
+              for name in assets:
+                  path = repo / name
+                  info = path.lstat()
+                  require(path.resolve() == path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                          0 < info.st_size <= 1024 * 1024, 'nonregular or oversized asset')
+                  result[name] = path.read_bytes()
+              return result
+          def changes(repo):
+              rows = git(repo, '-c', 'core.filemode=true', 'status', '--porcelain=v1', '-z', '--no-renames',
+                         '--ignore-submodules=none', '--untracked-files=all').split(b'\0')
+              names = set()
+              for row in filter(None, rows):
+                  require(row.startswith(b' M ') and row[3:] in known, 'unexpected index, path or worktree edit')
+                  names.add(known[row[3:]])
+              return names
+          def observe(layout, side, commit, temp):
+              repo = temp / 'checkout'
+              home, scratch = temp / 'home', temp / 'tmp'
+              for directory in (repo, home, scratch): directory.mkdir()
+              git(repo, 'init', '-q', '--template=')
+              (repo / '.git/objects/info/alternates').write_text(str(root / 'source/.git/objects') + '\n')
+              shallow = root / 'source/.git/shallow'
+              if shallow.exists(): (repo / '.git/shallow').write_bytes(shallow.read_bytes())
+              git(repo, 'checkout', '-q', '--detach', commit)
+              require(git(repo, 'rev-parse', 'HEAD^{tree}').decode().strip() == trees[side], 'wrong checkout')
+              require(not (repo / '.env').exists() and not (repo / '.env').is_symlink(), 'dotenv present')
+              original = snapshot(repo)
+              env = dict(os.environ, HOME=str(home), TMPDIR=str(scratch), RUNNER_TEMP=str(scratch),
+                         XDG_CACHE_HOME=str(home / 'cache'), XDG_DATA_HOME=str(home / 'data'),
+                         XDG_CONFIG_HOME=str(home / 'config'), PNPM_HOME=str(home / 'pnpm'))
+              def run(phase, args, log=subprocess.DEVNULL):
+                  rc = subprocess.run(['pnpm', *args], cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=log, stderr=subprocess.STDOUT, timeout=1800 if phase == 'install' else 300).returncode
+                  print(f'PHASE layout={layout} side={side} phase={phase} rc={rc}', flush=True)
+                  return rc
+              args = ['install', '--frozen-lockfile'] + (['--config.node-linker=hoisted'] if layout == 'hoisted' else [])
+              require(run('install', args) == 0, 'install failed')
+              dep = repo / 'node_modules/esbuild'
+              require(dep.is_dir() and repo in dep.resolve().parents and dep.is_symlink() == (layout == 'isolated'), 'installed layout mismatch')
+              require(not changes(repo) and snapshot(repo) == original, 'install changed inputs')
+              with tempfile.TemporaryFile(dir=scratch) as log:
+                  first = run('initial-check', ['runtime:scripts:check'], log)
+                  require(log.tell() <= 4 * 1024 * 1024, 'oversized initial check log')
+                  log.seek(0)
+                  stale = re.findall(rb'^Error: Runtime script assets are stale; run pnpm runtime:scripts:gen: ([^\r\n]+)\r?$', log.read(), re.M)
+              require(not changes(repo), 'initial check changed inputs')
+              require(run('generate', ['runtime:scripts:gen']) == 0, 'generator failed')
+              generated = snapshot(repo)
+              changed = {name for name in assets if original[name] != generated[name]}
+              require(run('repeat-check', ['runtime:scripts:check']) == 0, 'repeat check failed')
+              require(changes(repo) == changed and snapshot(repo) == generated, 'generation scope or repeat changed')
+              for name in sorted(assets):
+                  print(f'ASSET layout={layout} side={side} path={name} tracked={sha(original[name])} generated={sha(generated[name])}', flush=True)
+              require((not changed and first == 0 and not stale) or
+                      (changed and first != 0 and len(stale) == 1 and sorted(stale[0].split(b', ')) == sorted(name.encode() for name in changed)),
+                      'initial check and generated paths disagree')
+              return original, generated, changed
+
+          known = {name.encode(): name for name in assets}
+          candidate = git(root / 'source', 'rev-parse', 'HEAD').decode().strip()
+          require(git(root / 'source', 'show', '-s', '--format=%T %P', candidate).decode().strip() == trees['candidate'] + ' ' + base and
+                  git(root / 'base', 'rev-parse', 'HEAD').decode().strip() == base, 'bootstrap identity mismatch')
+          observations = {}
+          for layout in layouts:
+              for side, commit in [('base', base), ('candidate', candidate)]:
+                  try:
+                      with tempfile.TemporaryDirectory(dir=root, prefix=f'{layout}-{side}-') as temp:
+                          observations[layout, side] = observe(layout, side, commit, Path(temp))
+                  except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                      reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+                      print(f'BLOCKED layout={layout} side={side} reason={reason}', flush=True)
+          require(len(observations) == 4, 'incomplete differential; no artifact')
+          tracked = observations['isolated', 'base'][0]
+          approved = True
+          any_stale = False
+          for layout in layouts:
+              left_original, left, left_drift = observations[layout, 'base']
+              right_original, right, right_drift = observations[layout, 'candidate']
+              require(left_original == right_original == tracked, 'tracked assets differ before generation')
+              any_stale |= bool(left_drift | right_drift)
+              delta = {name for name in assets if left[name] != right[name]}
+              for name in sorted(left_drift | right_drift | delta):
+                  kind = 'side-difference' if name in delta else 'identical-common-drift'
+                  print(f'COMPARE layout={layout} kind={kind} path={name} base={sha(left[name])} candidate={sha(right[name])}', flush=True)
+              approved &= (delta == pair and right_drift - left_drift == pair and right_drift == left_drift | pair and
+                           left_drift <= ({size_asset} if layout == 'hoisted' else set()))
+          for side in ('base', 'candidate'):
+              hoisted, isolated = [observations[layout, side][1] for layout in layouts]
+              for name in sorted(assets):
+                  if hoisted[name] != isolated[name]:
+                      print(f'LAYOUT side={side} path={name} hoisted={sha(hoisted[name])} isolated={sha(isolated[name])}', flush=True)
+                      approved &= name == size_asset
+          if not any_stale: sys.exit(0)
+          if not approved: sys.exit(20)
+          destination = root / 'recovery'
+          destination.mkdir(mode=0o700)
+          for name in sorted(pair):
+              isolated = observations['isolated', 'candidate'][1][name]
+              hoisted = observations['hoisted', 'candidate'][1][name]
+              require(isolated == hoisted and len(isolated) <= 128 * 1024, 'recovery byte mismatch or size limit')
+              path = destination / name
+              path.parent.mkdir(parents=True, exist_ok=True)
+              with path.open('xb') as out: out.write(isolated)
+              require(sha(path.read_bytes()) == sha(isolated) == sha(hoisted), 'recovery digest mismatch')
+              print(f'RECOVERY path={name} sha256={sha(isolated)}', flush=True)
+          require({str(path.relative_to(destination)) for path in destination.rglob('*') if not path.is_dir()} == pair, 'extra recovery entry')
+          sys.exit(21)
+          PY
+          case "$result" in
+            0) echo 'No frozen-tree drift in either layout.' ;;
+            20) echo 'Drift reproduced but not eligible for recovery.'; exit 1 ;;
+            21) printf 'recover=true\n' >> "$GITHUB_OUTPUT" ;;
+            *) echo 'Incomplete or inconsistent diagnosis; no artifact.'; exit 1 ;;
+          esac
+      - name: Retain only the two cross-verified generated files at their original paths
+        if: success() && steps.compare.outputs.recover == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pr-203382-dad96-runtime-assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gateway-proof/recovery/runtime-process-scripts.generated.mjs
+            ${{ runner.temp }}/gateway-proof/recovery/src/infra/daemon-runtime-probe.generated.mjs
+          if-no-files-found: error
+          retention-days: 1
+      - name: Report the original candidate check as failed even after successful recovery
+        if: success() && steps.compare.outputs.recover == 'true'
+        run: |
+          echo 'The frozen candidate failed runtime:scripts:check before generation; the retained bytes are diagnostic evidence only.'
+          exit 1
