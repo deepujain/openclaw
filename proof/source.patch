@@ -1,0 +1,1437 @@
+diff --git a/docs/install/updating.md b/docs/install/updating.md
+index 80b2f07c371ed811db78c30d26ff1aaf36305e74..24cc8de7d6ce7169d25945f890166a14a3f95cba 100644
+--- a/docs/install/updating.md
++++ b/docs/install/updating.md
+@@ -97,9 +97,11 @@ app updater to update the bundled Gateway and runtime together. The official
+ container image declares `owner: "container-image"`: pull the new image and
+ recreate the container. `openclaw update`, `openclaw update repair`, and Gateway
+ update requests return the marker's update hint without changing the package or
+-stopping the Gateway; background checks skip package-registry updates. Missing
+-or invalid markers retain normal install behavior, with a warning for an invalid
+-marker. An npm, pnpm, Bun or Git install that you set up yourself inside a
++stopping the Gateway; background checks skip package-registry updates. Gateway
++`update.status` reports the owner in `schedule.install.host`. In Settings → Updates,
++the Control UI shows the owner's guidance instead of a Gateway update action.
++Missing or invalid markers retain normal install behavior, with a warning for an
++invalid marker. An npm, pnpm, Bun or Git install that you set up yourself inside a
+ container, devcontainer or LXC host has no marker and updates normally.
+
+ After a Mac app update, recovery checks the service selected by the connection
+diff --git a/packages/gateway-protocol/src/schema/config.test.ts b/packages/gateway-protocol/src/schema/config.test.ts
+index 0021554a340e0632064ec4e6e0ac01e84864fb86..f397f3c5ac7b6065fb7a8c290ca850915e867f05 100644
+--- a/packages/gateway-protocol/src/schema/config.test.ts
++++ b/packages/gateway-protocol/src/schema/config.test.ts
+@@ -49,6 +49,51 @@ describe("ConfigSchemaLookupResultSchema", () => {
+ });
+
+ describe("update protocol schemas", () => {
++  it("carries the owner of a host-owned installation and rejects unknown owners", () => {
++    const payload = {
++      channel: "stable",
++      autoEnabled: false,
++      install: {
++        kind: "host",
++        host: {
++          owner: "macos-app",
++          displayName: "OpenClaw.app",
++          updateHint: "Update OpenClaw.app to update this Gateway.",
++        },
++      },
++    };
++    expect(Value.Check(UpdateScheduleStateSchema, payload)).toBe(true);
++    expect(
++      Value.Check(UpdateScheduleStateSchema, {
++        ...payload,
++        install: { ...payload.install, host: { ...payload.install.host, owner: "other-app" } },
++      }),
++    ).toBe(false);
++    expect(
++      Value.Check(UpdateScheduleStateSchema, {
++        ...payload,
++        install: { ...payload.install, host: { ...payload.install.host, updateHint: "" } },
++      }),
++    ).toBe(false);
++  });
++
++  it("carries the official image's update guidance", () => {
++    expect(
++      Value.Check(UpdateScheduleStateSchema, {
++        channel: "stable",
++        autoEnabled: false,
++        install: {
++          kind: "host",
++          host: {
++            owner: "container-image",
++            displayName: "the OpenClaw container image",
++            updateHint: "Pull the new image and recreate the container to update this Gateway.",
++          },
++        },
++      }),
++    ).toBe(true);
++  });
++
+   it("carries inspect-only immutable retention facts without granting collection", () => {
+     const releaseRetention = {
+       version: 1,
+diff --git a/packages/gateway-protocol/src/schema/config.ts b/packages/gateway-protocol/src/schema/config.ts
+index 9c767fce8af4551304fa37159c80a800e06cb28a..fb800b8ab7d0d651b67f5fda470271e643eb4c37 100644
+--- a/packages/gateway-protocol/src/schema/config.ts
++++ b/packages/gateway-protocol/src/schema/config.ts
+@@ -204,9 +204,22 @@ export const UpdateScheduleStateSchema = closedObject({
+   autoEnabled: Type.Boolean(),
+   install: Type.Optional(
+     closedObject({
+-      kind: stringLiteralUnion(["package", "git", "immutable", "unknown"]),
++      kind: stringLiteralUnion(["package", "git", "immutable", "host", "unknown"]),
+       git: Type.Optional(GitUpdateStatusSchema),
+       immutable: Type.Optional(UpdateImmutableInstallSchema),
++      /** Present when another application owns updates; clients show guidance instead of Gateway update actions. */
++      host: Type.Optional(
++        closedObject({
++          owner: stringLiteralUnion([
++            "macos-app",
++            "desktop-app",
++            "container-image",
++            "immutable-deployer",
++          ]),
++          displayName: NonEmptyString,
++          updateHint: NonEmptyString,
++        }),
++      ),
+     }),
+   ),
+   target: Type.Optional(
+diff --git a/src/gateway/server-methods/update-status-schedule.test.ts b/src/gateway/server-methods/update-status-schedule.test.ts
+index 77971ec40aae1fe999b58f3cde100c5e679659ba..0725b168a03feeb535f8802810b0378596a8e49b 100644
+--- a/src/gateway/server-methods/update-status-schedule.test.ts
++++ b/src/gateway/server-methods/update-status-schedule.test.ts
+@@ -340,7 +340,7 @@ it("keeps the optional schedule unknown when local identity cannot resolve its c
+   expect(install).toHaveBeenCalledExactlyOnceWith(false, expect.any(AbortSignal));
+ });
+
+-it("omits app-owned install and stale package targets from the protocol schedule", async () => {
++it("reports the app owner and omits stale package targets from the protocol schedule", async () => {
+   stalePackageSchedule("dev", false);
+   install.mockResolvedValue(
+     installAt("host", "/opt/OpenClaw.app/openclaw", {
+@@ -350,10 +350,201 @@ it("omits app-owned install and stale package targets from the protocol schedule
+
+   const result = await status(makeConfig(), { refreshCheckout: true });
+
+-  expect(result.schedule).toEqual({ channel: "dev", autoEnabled: false });
++  expect(result.schedule).toEqual({
++    channel: "dev",
++    autoEnabled: false,
++    install: {
++      kind: "host",
++      host: {
++        owner: "macos-app",
++        displayName: "OpenClaw.app",
++        updateHint: "Update OpenClaw.app to update this Gateway.",
++      },
++    },
++  });
+   expect(result.updateAvailable).toBeNull();
+ });
+
++it("keeps refreshed host guidance for subsequent status reads on dev", async () => {
++  const config = makeConfig("dev");
++  const root = "/opt/OpenClaw.app/openclaw";
++  const owner = createMacosAppInstallOwner();
++  const updateHint = "Choose Check for Updates in OpenClaw.app.";
++  install.mockResolvedValueOnce(installAt("host", root, { installOwner: owner }));
++  await lifecycle.initialize();
++  install.mockResolvedValueOnce(
++    installAt("host", root, { installOwner: { ...owner, updateHint } }),
++  );
++
++  const refreshed = await status(config, { refreshCheckout: true });
++  const cached = await status(config);
++
++  expect([refreshed, cached].map((reply) => reply.schedule.install.host.updateHint)).toEqual([
++    updateHint,
++    updateHint,
++  ]);
++  expect(install).toHaveBeenCalledTimes(2);
++});
++
++it("observes a stable package's host marker being added, edited, and removed without remote discovery", async () => {
++  vi.stubEnv("OPENCLAW_NO_AUTO_UPDATE", undefined);
++  const config = makeConfig("stable", true);
++  const root = "/opt/OpenClaw.app/openclaw";
++  const pkg = installAt("package", root);
++  const owner = createMacosAppInstallOwner();
++  install.mockResolvedValueOnce(pkg);
++  await lifecycle.initialize();
++  stalePackageSchedule("stable");
++  install.mockClear();
++  const { scheduleChanged } = trackNotifications();
++
++  for (const updateHint of [owner.updateHint, "Choose Check for Updates in OpenClaw.app."]) {
++    install.mockResolvedValueOnce(
++      installAt("host", root, { installOwner: { ...owner, updateHint } }),
++    );
++    const refreshed = await status(config, { refreshCheckout: true });
++    expect(refreshed.schedule).toEqual({
++      channel: "stable",
++      autoEnabled: false,
++      install: {
++        kind: "host",
++        host: { owner: owner.owner, displayName: owner.displayName, updateHint },
++      },
++    });
++    expect(getUpdateSchedule()).toEqual(refreshed.schedule);
++    expect(scheduleChanged).toHaveBeenLastCalledWith(refreshed.schedule);
++    expect((await status(config)).schedule).toEqual(refreshed.schedule);
++  }
++
++  install.mockResolvedValueOnce(pkg);
++  const removed = await status(config, { refreshCheckout: true });
++  expect(removed.schedule).toEqual({
++    channel: "stable",
++    autoEnabled: true,
++    install: { kind: "package" },
++  });
++  expect(getUpdateSchedule()).toEqual(removed.schedule);
++  expect(scheduleChanged).toHaveBeenNthCalledWith(3, removed.schedule);
++  expect((await status(config)).schedule).toEqual(removed.schedule);
++  expect(scheduleChanged).toHaveBeenCalledTimes(3);
++  expect(install.mock.calls.map(([fetchRemoteGit]) => fetchRemoteGit)).toEqual([
++    false,
++    false,
++    false,
++  ]);
++});
++
++it.each([
++  ["stable", "host"],
++  ["dev", "host"],
++  ["stable", "package"],
++  ["dev", "package"],
++] as const)(
++  "rejects failed discovery on %s without replacing the last known %s install",
++  async (channel, kind) => {
++    const config = makeConfig(channel);
++    const owner = createMacosAppInstallOwner();
++    const previous = installAt(kind, "/openclaw", kind === "host" ? { installOwner: owner } : {});
++    lifecycle.installStatus = previous;
++    const known =
++      kind === "host"
++        ? {
++            kind,
++            host: {
++              owner: owner.owner,
++              displayName: owner.displayName,
++              updateHint: owner.updateHint,
++            },
++          }
++        : { kind };
++    cache({ channel, autoEnabled: false, install: known });
++    const before = getUpdateSchedule();
++    const { scheduleChanged } = trackNotifications();
++    install.mockResolvedValueOnce(
++      installAt("unknown", null, {
++        error: { status: "failed", message: "Git discovery timed out", timeoutMs: 120_000 },
++      }),
++    );
++
++    const reply = await requestStatus(() => config, { refreshCheckout: true });
++
++    expect(reply).toHaveBeenCalledExactlyOnceWith(false, undefined, unavailable);
++    expect(scheduleChanged).not.toHaveBeenCalled();
++    expect(getUpdateSchedule()).toBe(before);
++    expect((await status(config)).schedule.install).toMatchObject({
++      kind,
++      ...(kind === "host" ? { host: { owner: "macos-app" } } : {}),
++    });
++  },
++);
++
++it("compares the new Dev checkout on the first refresh after losing the app marker", async () => {
++  const config = makeConfig(null);
++  lifecycle.installStatus = installAt("host", "/opt/openclaw", {
++    installOwner: createMacosAppInstallOwner(),
++  });
++  const { scheduleChanged } = trackNotifications();
++  install.mockImplementation(async (fetchRemoteGit: boolean) =>
++    discovered(createDevGitStatus({ fetchOk: fetchRemoteGit ? true : null })),
++  );
++
++  const refreshed = await status(config, { refreshCheckout: true });
++
++  expect(refreshed.schedule).toMatchObject({
++    channel: "dev",
++    install: { kind: "git", git: { status: "behind", commitsBehind: 2 } },
++    target: { kind: "git", upstreamSha: "upstream-sha" },
++  });
++  expect(refreshed.updateAvailable).toMatchObject({ upstreamSha: "upstream-sha" });
++  expect(scheduleChanged).toHaveBeenCalledExactlyOnceWith(refreshed.schedule);
++  expect(install.mock.calls.map(([fetchRemoteGit]) => fetchRemoteGit)).toEqual([false, true]);
++});
++
++it.each(["switch-to-dev", "unreadable-head"] as const)(
++  "does not report a successful Stable package refresh after %s",
++  async (scenario) => {
++    let config = makeConfig("stable");
++    lifecycle.installStatus = installAt("package");
++    stalePackageSchedule("stable");
++    const before = getUpdateSchedule();
++    const { scheduleChanged, availableChanged } = trackNotifications();
++    install.mockImplementationOnce(async () => {
++      const checkout = createDevGitStatus({ fetchOk: null });
++      if (scenario === "switch-to-dev") {
++        config = makeConfig("dev");
++        return discovered(checkout);
++      }
++      return discovered({
++        ...checkout,
++        git: { ...checkout.git, sha: null, error: "cannot resolve HEAD" },
++      });
++    });
++    const reply = await requestStatus(() => config, { refreshCheckout: true });
++    expect(reply).toHaveBeenCalledExactlyOnceWith(false, undefined, unavailable);
++    expect(getUpdateSchedule()).toBe(before);
++    expect(scheduleChanged).not.toHaveBeenCalled();
++    expect(availableChanged).not.toHaveBeenCalled();
++  },
++);
++
++it("does not announce Dev availability when policy changes during the first Git comparison", async () => {
++  let config = makeConfig(null);
++  lifecycle.installStatus = installAt("host", "/opt/openclaw", {
++    installOwner: createMacosAppInstallOwner(),
++  });
++  const { scheduleChanged, availableChanged } = trackNotifications();
++  install.mockImplementation(async (fetchRemoteGit: boolean) => {
++    if (fetchRemoteGit) {
++      config = makeConfig("stable");
++    }
++    return discovered(createDevGitStatus({ fetchOk: fetchRemoteGit ? true : null }));
++  });
++  const reply = await requestStatus(() => config, { refreshCheckout: true });
++  expect(reply).toHaveBeenCalledExactlyOnceWith(false, undefined, unavailable);
++  expect(availableChanged).not.toHaveBeenCalled();
++  expect(scheduleChanged).not.toHaveBeenCalled();
++});
++
+ it.for([false, true])(
+   "preserves a no-op refresh after initialization (applying=%s)",
+   async (applying, { signal }) => {
+diff --git a/src/infra/update-install-status.test.ts b/src/infra/update-install-status.test.ts
+index cbdbcd4abef188f73e6edc5766231a23df1937ce..ae49eb74fba37db8b4d45c9236de206005c28eb3 100644
+--- a/src/infra/update-install-status.test.ts
++++ b/src/infra/update-install-status.test.ts
+@@ -55,7 +55,18 @@ it.each(["root", "current", "release"] as const)(
+       packageManager: "unknown",
+     });
+     expect(prepared.installStatus.status.error).toBeUndefined();
+-    expect(prepared.readOnlySchedule).toEqual({ channel: "dev", autoEnabled: false });
++    expect(prepared.readOnlySchedule).toEqual({
++      channel: "dev",
++      autoEnabled: false,
++      install: {
++        kind: "host",
++        host: {
++          owner: "immutable-deployer",
++          displayName: "immutable release deployment owner",
++          updateHint: expect.stringContaining("deployment owner"),
++        },
++      },
++    });
+     expect(mocks.git).not.toHaveBeenCalled();
+     expect((await fs.readdir(root)).toSorted()).toEqual(["current", "releases"]);
+     expect(await fs.readlink(path.join(root, "current"))).toBe(`releases/${sha}`);
+diff --git a/src/infra/update-install-status.ts b/src/infra/update-install-status.ts
+index a9d7e2c9c43bf20f077cb03a09e0501664529a53..1f8d1fb17796efdc6895564b116cc3107789f4fd 100644
+--- a/src/infra/update-install-status.ts
++++ b/src/infra/update-install-status.ts
+@@ -195,9 +195,26 @@ export function withUpdateInstallStatus(
+   root: string | null,
+ ): UpdateScheduleState {
+   if (update.installKind === "host") {
+-    // Host ownership is not a package/Git update target in the Gateway protocol.
++    // Host ownership is not a package/Git update target in the Gateway protocol, but clients
++    // need it to show the owner's guidance instead of an update action the Gateway refuses.
+     const { install: _install, target: _target, campaign: _campaign, ...rest } = schedule;
+-    return { ...rest, autoEnabled: false };
++    const { installOwner } = update;
++    return {
++      ...rest,
++      autoEnabled: false,
++      ...(installOwner
++        ? {
++            install: {
++              kind: "host",
++              host: {
++                owner: installOwner.owner,
++                displayName: installOwner.displayName,
++                updateHint: installOwner.updateHint,
++              },
++            },
++          }
++        : {}),
++    };
+   }
+   if (update.installKind === "immutable") {
+     const { target: _target, campaign: _campaign, ...rest } = schedule;
+diff --git a/src/infra/update-startup-host-owned.test.ts b/src/infra/update-startup-host-owned.test.ts
+index 0714ea9cdda93c5bca19ab80c67c52c77a21f117..53652bd7f91cda7453ba3de6f35ae3636afe06fe 100644
+--- a/src/infra/update-startup-host-owned.test.ts
++++ b/src/infra/update-startup-host-owned.test.ts
+@@ -91,7 +91,18 @@ it.each(["stable", "beta", "dev", "extended-stable"] as const)(
+     expect(runCommandWithTimeout).not.toHaveBeenCalled();
+     expect(runAutoUpdate).not.toHaveBeenCalled();
+     expect(getUpdateAvailable()).toBeNull();
+-    expect(getUpdateSchedule()).toEqual({ channel, autoEnabled: false });
++    expect(getUpdateSchedule()).toEqual({
++      channel,
++      autoEnabled: false,
++      install: {
++        kind: "host",
++        host: {
++          owner: "macos-app",
++          displayName: "OpenClaw.app",
++          updateHint: "Update OpenClaw.app to update this Gateway.",
++        },
++      },
++    });
+     expect(lifecycle.campaign?.getState()).toBeUndefined();
+   },
+ );
+diff --git a/src/infra/update-startup-refresh.test.ts b/src/infra/update-startup-refresh.test.ts
+index 20703e63a2a27cd7b5221d9167d2ebd617eee44a..5c904587e2bb24be65a56307d792fdf85db463e0 100644
+--- a/src/infra/update-startup-refresh.test.ts
++++ b/src/infra/update-startup-refresh.test.ts
+@@ -287,6 +287,57 @@ describe("interactive Dev update discovery", () => {
+     },
+   );
+
++  it("keeps background app ownership when an earlier manual Dev check finishes", async () => {
++    const { createMacosAppInstallOwner } =
++      await import("../commands/test-runtime-config-helpers.js");
++    const git = mockDevGitStatus();
++    await lifecycle.initialize();
++    const discovery = paused<UpdateCheckResult>(git);
++    vi.mocked(checkUpdateStatus).mockImplementationOnce(discovery.call);
++    const manual = refreshGatewayUpdateStatus(() => autoConfig).catch((error: unknown) => error);
++    await discovery.during(manual, async (resume) => {
++      vi.mocked(checkUpdateStatus).mockResolvedValue({
++        ...packageStatus,
++        installKind: "host",
++        installOwner: createMacosAppInstallOwner(),
++      });
++      await runGatewayUpdateCheck({ cfg: autoConfig });
++      resume(git);
++      expect(await manual).toMatchObject({ message: expect.stringContaining("superseded") });
++      expect(getGatewayUpdateSchedule(autoConfig, "dev").install?.kind).toBe("host");
++      expect(getUpdateSchedule()?.target).toBeUndefined();
++    });
++  });
++
++  it.each(["disabled policy", "current checkout"] as const)(
++    "does not reannounce a target retired by %s during the cooldown read",
++    async (retiredBy) => {
++      mockDevGitStatus({ behind: 0 });
++      await runGatewayUpdateCheck({ cfg: autoConfig });
++      mockDevGitStatus();
++      const cooldown = paused(undefined);
++      const { readConfigMachineStateAsync } =
++        await import("../state/config-machine-state-async.js");
++      vi.mocked(readConfigMachineStateAsync).mockImplementationOnce(cooldown.call);
++      const manual = refreshGatewayUpdateStatus(() => autoConfig);
++      await cooldown.during(manual, async (resume) => {
++        expectGitTarget("upstream-sha");
++        if (retiredBy === "disabled policy") {
++          await runGatewayUpdateCheck({ cfg: { update: { channel: "dev", checkOnStart: false } } });
++        } else {
++          mockDevGitStatus({ behind: 0 });
++          await refreshGatewayUpdateStatus(() => ({ ...autoConfig }));
++        }
++        resume(undefined);
++        await manual;
++        expect(getUpdateSchedule()?.target).toBeUndefined();
++        expect(campaign.getState()).toBeUndefined();
++        await vi.advanceTimersByTimeAsync(60_000);
++        expect(runCampaignUpdate).not.toHaveBeenCalled();
++      });
++    },
++  );
++
+   it.each([
+     { tag: "v2026.10.0-beta.1", channel: "beta", fetchOk: true },
+     { tag: "v2026.9.30", channel: "stable", fetchOk: false },
+diff --git a/src/infra/update-startup.ts b/src/infra/update-startup.ts
+index 948c1c952c761097545a1eeaa915a4b677f20b0c..3eac104f1b36b3ceb5b8e58a484d8c528cdd9308 100644
+--- a/src/infra/update-startup.ts
++++ b/src/infra/update-startup.ts
+@@ -379,11 +379,15 @@ async function runGatewayUpdateCheckOwned(
+     target,
+     installStatus,
+   ) => {
++    const publishedTarget = getUpdateSchedule()?.target;
+     await lifecycle
+       .run(async () => {
+         const state = await readState();
+         const lastAttemptAt = state.autoLastAttemptAt ? Date.parse(state.autoLastAttemptAt) : null;
+         if (
++          lifecycle.announceDevGitUpdate !== announceDevGitUpdate ||
++          publishedTarget?.kind !== "git" ||
++          getUpdateSchedule()?.target !== publishedTarget ||
+           hasRecentAutoAttempt(
+             params.getConfig(),
+             lastAttemptAt,
+@@ -439,6 +443,7 @@ async function runGatewayUpdateCheckOwned(
+     return;
+   }
+   if (readOnlySchedule) {
++    lifecycle.installStatus = installStatus;
+     retireUpdateTarget(readOnlySchedule, updateCampaign, params);
+     return;
+   }
+diff --git a/src/infra/update-status-schedule.ts b/src/infra/update-status-schedule.ts
+index 68826556094275906324a6b3c37b0b1228a414a5..15fc0fb40dd52ef73f891be362d97f6cc551a063 100644
+--- a/src/infra/update-status-schedule.ts
++++ b/src/infra/update-status-schedule.ts
+@@ -14,6 +14,7 @@ import {
+   resolveStartupInstallStatus,
+   withUpdateInstallStatus,
+ } from "./update-install-status.js";
++import type { StartupInstallStatus } from "./update-install-status.types.js";
+ import { canRunDevGitCampaign, resolveDevGitUpdate } from "./update-startup-refresh.js";
+ import {
+   getUpdateSchedule,
+@@ -23,6 +24,22 @@ import {
+   withoutUpdateCampaign,
+ } from "./update-status-state.js";
+
++function isConfiguredAutoUpdateEnabled(cfg: OpenClawConfig): boolean {
++  return (
++    Boolean(cfg.update?.auto?.enabled) &&
++    cfg.update?.checkOnStart !== false &&
++    !isTruthyEnvValue(process.env.OPENCLAW_NO_AUTO_UPDATE)
++  );
++}
++
++function hasInstallIdentity(status: StartupInstallStatus["status"]): boolean {
++  return (
++    !status.error &&
++    status.installKind !== "unknown" &&
++    (status.installKind !== "git" || Boolean(status.git && !status.git.error))
++  );
++}
++
+ /** Projects scheduler facts independently of optional checkout discovery. */
+ export function getGatewayUpdateSchedule(
+   cfg: OpenClawConfig,
+@@ -40,14 +57,14 @@ export function getGatewayUpdateSchedule(
+       : { channel };
+   const result = {
+     ...facts,
+-    autoEnabled:
+-      Boolean(cfg.update?.auto?.enabled) &&
+-      cfg.update?.checkOnStart !== false &&
+-      !isTruthyEnvValue(process.env.OPENCLAW_NO_AUTO_UPDATE),
++    autoEnabled: isConfiguredAutoUpdateEnabled(cfg),
+     ...(campaign ? { campaign } : {}),
+   };
+   const install = currentUpdateCheckLifecycle().installStatus;
+-  return install && (install.status.error?.timeoutMs || install.status.installKind === "immutable")
++  return install &&
++    (install.status.error?.timeoutMs ||
++      install.status.installKind === "immutable" ||
++      install.status.installKind === "host")
+     ? withUpdateInstallStatus(result, install.status, true, install.installReceipt, install.root)
+     : result;
+ }
+@@ -63,22 +80,55 @@ export function refreshGatewayUpdateStatus(getConfig: () => OpenClawConfig): Pro
+   const refresh = lifecycle
+     .run(async (signal) => {
+       const scheduleAtStart = getUpdateSchedule();
++      const cachedInstall = lifecycle.installStatus;
+       const configured = normalizeUpdateChannel(cfg.update?.channel);
+-      const channel =
+-        configured ??
++      const channelFor = (status: StartupInstallStatus["status"]) =>
+         resolveEffectiveUpdateChannel({
++          configChannel: configured,
+           currentVersion: VERSION,
+-          ...(await lifecycle.initialize()).status,
++          ...status,
+         }).channel;
+-      if (channel !== "dev" && (await lifecycle.initialize()).status.installKind !== "immutable") {
+-        return;
++      const channel = configured ?? channelFor((await lifecycle.initialize()).status);
++      let observedInstall = lifecycle.installStatus;
++      let localInstall: StartupInstallStatus | undefined;
++      if (channel !== "dev") {
++        const initialized = await lifecycle.initialize();
++        observedInstall = initialized;
++        if (initialized.status.installKind !== "immutable") {
++          localInstall =
++            initialized === cachedInstall
++              ? await resolveStartupInstallStatus(false, signal)
++              : initialized;
++          const { status } = localInstall;
++          if (!hasInstallIdentity(status)) {
++            throw new Error("Could not identify the Gateway installation. Try again.");
++          }
++          if (status.installKind === "git" && channelFor(status) === "dev") {
++            localInstall = undefined;
++          } else if (
++            initialized.status.installKind !== "host" &&
++            status.installKind !== "host" &&
++            status.installKind !== "immutable" &&
++            normalizeUpdateChannel(getConfig().update?.channel) === configured
++          ) {
++            return;
++          }
++        }
+       }
+       const assertCurrent = () => {
+         const schedule = getUpdateSchedule();
+         const campaign = lifecycle.campaign?.getState();
++        const currentInstall = lifecycle.installStatus;
++        const sameCheckout =
++          observedInstall?.status.installKind === "git" &&
++          currentInstall?.status.installKind === "git" &&
++          observedInstall.root !== null &&
++          currentInstall.root === observedInstall.root;
+         if (
+           campaign?.state === "applying" ||
+           !lifecycle.isCurrent() ||
++          (currentInstall !== observedInstall && !sameCheckout) ||
++          normalizeUpdateChannel(getConfig().update?.channel) !== configured ||
+           signal.aborted ||
+           (campaign && (schedule?.channel !== channel || schedule.campaign?.id !== campaign.id)) ||
+           (schedule !== scheduleAtStart && schedule?.channel !== channel)
+@@ -87,43 +137,49 @@ export function refreshGatewayUpdateStatus(getConfig: () => OpenClawConfig): Pro
+         }
+       };
+       assertCurrent();
+-      const { root, status, installReceipt } = await resolveStartupInstallStatus(true, signal);
++      const { root, status, installReceipt } =
++        localInstall ?? (await resolveStartupInstallStatus(true, signal));
+       assertCurrent();
+       const unavailable =
+         status.error ||
+         (channel === "dev" && status.installKind === "unknown") ||
+-        resolveGitScheduleStatus(status, installReceipt, root)?.status === "unavailable";
++        (!localInstall &&
++          resolveGitScheduleStatus(status, installReceipt, root)?.status === "unavailable");
+       // A failed remote fetch does not invalidate freshly read local Git identity.
+-      const identityUnavailable =
+-        status.error ||
+-        status.installKind === "unknown" ||
+-        (status.installKind === "git" && (!status.git || status.git.error));
+-      const refreshedChannel = identityUnavailable
+-        ? channel
+-        : resolveEffectiveUpdateChannel({
+-            configChannel: configured,
+-            currentVersion: VERSION,
+-            ...status,
+-          }).channel;
++      const identityUnavailable = !hasInstallIdentity(status);
++      if (
++        identityUnavailable &&
++        (observedInstall?.status.installKind === "host" ||
++          observedInstall?.status.installKind === "package")
++      ) {
++        throw new Error("Could not identify the Gateway installation. Try again.");
++      }
++      const refreshedChannel = identityUnavailable ? channel : channelFor(status);
++      const compareGit =
++        !localInstall && refreshedChannel === "dev" && status.installKind === "git";
++      const update = compareGit && !unavailable ? await resolveDevGitUpdate(status, signal) : null;
++      assertCurrent();
+       // Repair failed discovery and invalidate generation facts when the adopted
+       // installation or prepared receipt changes, including loss of ownership.
+       if (
+         (lifecycle.installStatus?.status.error && !status.error) ||
+         (!status.error &&
+           status.installKind !== "unknown" &&
+-          (lifecycle.installStatus?.status.installKind !== status.installKind ||
++          (status.installKind === "host" ||
++            lifecycle.installStatus?.status.installKind !== status.installKind ||
+             refreshedChannel !== channel)) ||
++        (!status.error && lifecycle.installStatus?.status.installKind === "host") ||
+         lifecycle.installStatus?.status.installKind === "immutable" ||
+         status.installKind === "immutable"
+       ) {
+         lifecycle.installStatus = { root, status, installReceipt };
+       }
+       const schedule = getUpdateSchedule();
+-      const current =
+-        schedule?.channel === refreshedChannel
+-          ? schedule
+-          : { channel: refreshedChannel, autoEnabled: Boolean(getConfig().update?.auto?.enabled) };
+-      const next = withUpdateInstallStatus(current, status, true, installReceipt, root);
++      const current = {
++        ...(schedule?.channel === refreshedChannel ? schedule : { channel: refreshedChannel }),
++        autoEnabled: isConfiguredAutoUpdateEnabled(getConfig()),
++      };
++      const next = withUpdateInstallStatus(current, status, !localInstall, installReceipt, root);
+       const publishSchedule = (published: UpdateScheduleState) =>
+         setUpdateScheduleCache({
+           next: published,
+@@ -138,7 +194,7 @@ export function refreshGatewayUpdateStatus(getConfig: () => OpenClawConfig): Pro
+         }
+         throw new Error("The latest Dev update could not be checked. Try again.");
+       }
+-      if (refreshedChannel !== "dev" || status.installKind !== "git") {
++      if (!compareGit) {
+         // A package check preserves supported package availability, never a
+         // target or campaign owned by a Git checkout that no longer exists.
+         if (status.installKind === "package" && schedule?.target?.kind !== "git") {
+@@ -154,8 +210,6 @@ export function refreshGatewayUpdateStatus(getConfig: () => OpenClawConfig): Pro
+         retireUpdateTarget(next, lifecycle.campaign, lifecycle);
+         return;
+       }
+-      const update = await resolveDevGitUpdate(status, signal);
+-      assertCurrent();
+       lifecycle.installStatus = { root, status, installReceipt };
+       const campaign = lifecycle.campaign;
+       if (!update) {
+diff --git a/ui/src/app/overlays-updates.ts b/ui/src/app/overlays-updates.ts
+index a5ab86321ff138c1a489bf7471a53d600414ee6a..b6b1d0d1eed7782edaa8419bea868356fdd2ecf5 100644
+--- a/ui/src/app/overlays-updates.ts
++++ b/ui/src/app/overlays-updates.ts
+@@ -51,6 +51,14 @@ export type ApplicationUpdateOverlayHooks = {
+ type UpdateHistory = { kind: "unknown" } | { kind: "known"; runId: string | null };
+ type UpdateAdmissionAttempt = { history: UpdateHistory; requestSent: boolean };
+
++const emptyUpdateOutcome = {
++  updateRun: null,
++  updateRunAcknowledged: false,
++  updateStatusBanner: null,
++  updateStatusCheckBanner: null,
++  recordedUpdateAttempt: null,
++};
++
+ export function createApplicationUpdateOverlays(
+   gateway: ApplicationGateway,
+   onChange: () => void,
+@@ -85,7 +93,7 @@ export function createApplicationUpdateOverlays(
+   let updateGatewayScope = gatewayCredentialScope(gateway.connection.gatewayUrl);
+   let profileId = gateway.snapshot.selfUser?.id ?? null;
+   const receipts = createUpdateRunReceipts();
+-  let updateRequestRunning = false;
++  let updateRequestPhase: "draining" | "requesting" | null = null;
+   let updateRunGeneration = 0;
+   let statusProjectionGeneration = 0;
+   let updateHoldInFlight = false;
+@@ -184,7 +192,8 @@ export function createApplicationUpdateOverlays(
+       campaign?.state === "applying" && snapshot.updateRun?.origin.campaignId !== campaign.id;
+     snapshot = {
+       ...snapshot,
+-      updateRunning: updateRequestRunning || snapshot.updateRun?.status === "running" || applying,
++      updateRunning:
++        updateRequestPhase !== null || snapshot.updateRun?.status === "running" || applying,
+       updateReconciliationPending:
+         runId !== null && (!snapshot.updateRun || snapshot.updateRun.status === "running"),
+     };
+@@ -408,7 +417,12 @@ export function createApplicationUpdateOverlays(
+     const targetChanged =
+       nextScope !== updateGatewayScope || (connected && nextProfile !== profileId);
+     const scopeChanged = targetChanged || (Boolean(next.hello?.auth) && !nextAccess.canAdmin);
+-    if (targetChanged) {
++    const nextConnectedSource = connected ? next.client : null;
++    const connectedSourceChanged = connectedSource !== nextConnectedSource;
++    if (
++      targetChanged ||
++      (updateRequestPhase === "draining" && (connectedSourceChanged || scopeChanged))
++    ) {
+       confirmationTargetGeneration++;
+     }
+     if (scopeChanged) {
+@@ -418,7 +432,7 @@ export function createApplicationUpdateOverlays(
+       runId = null;
+       updateHistory = { kind: "unknown" };
+       updateAttempt = null;
+-      updateRequestRunning = false;
++      updateRequestPhase = null;
+       setCurrentFailure(null);
+       snapshot = {
+         ...snapshot,
+@@ -435,8 +449,6 @@ export function createApplicationUpdateOverlays(
+     if (connected) {
+       profileId = nextProfile;
+     }
+-    const nextConnectedSource = connected ? next.client : null;
+-    const connectedSourceChanged = connectedSource !== nextConnectedSource;
+     const helloChanged = activeHello !== next.hello;
+     operatorAccess = nextAccess;
+     activeClient = next.client;
+@@ -455,7 +467,7 @@ export function createApplicationUpdateOverlays(
+       }
+       connectedEpoch++;
+       updateRunGeneration++;
+-      updateRequestRunning = false;
++      updateRequestPhase = null;
+     }
+     if (!connected || !next.client) {
+       snapshot = {
+@@ -499,7 +511,9 @@ export function createApplicationUpdateOverlays(
+
+   return {
+     get snapshot() {
+-      return snapshot;
++      return updateRequestPhase === "draining" && snapshot.updateRun?.status !== "running"
++        ? { ...snapshot, ...emptyUpdateOutcome }
++        : snapshot;
+     },
+     synchronizeGateway,
+     handleUpdateRunChanged(payload: unknown) {
+@@ -551,7 +565,7 @@ export function createApplicationUpdateOverlays(
+     captureUpdateTarget(this: void) {
+       const generation = confirmationTargetGeneration;
+       const revision = gateway.connectionRevision;
+-      // Keep target identity across reconnects; each action checks its live authority separately.
++      // Reconnect retains the target unless it interrupted admission before dispatch.
+       return () =>
+         !disposed &&
+         generation === confirmationTargetGeneration &&
+@@ -570,6 +584,7 @@ export function createApplicationUpdateOverlays(
+       if (
+         !client ||
+         !isCurrentClient(client) ||
++        snapshot.updateSchedule?.install?.host ||
+         snapshot.updateRunning ||
+         snapshot.updateReconciliationPending
+       ) {
+@@ -577,32 +592,33 @@ export function createApplicationUpdateOverlays(
+       }
+       const generation = ++updateRunGeneration;
+       const sessionKey = hooks.getActiveSessionKey?.();
+-      const attempt: UpdateAdmissionAttempt = {
+-        history: snapshot.updateRun
++      const attempt: UpdateAdmissionAttempt = { history: updateHistory, requestSent: false };
++      const retirePreviousOutcome = () => {
++        attempt.history = snapshot.updateRun
+           ? { kind: "known", runId: snapshot.updateRun.runId }
+-          : updateHistory,
+-        requestSent: false,
+-      };
+-      updateAttempt = attempt;
+-      runId = null;
+-      updateRequestRunning = true;
+-      setCurrentFailure(null);
+-      snapshot = {
+-        ...snapshot,
+-        updateRun: null,
+-        updateRunAcknowledged: false,
+-        updateStatusBanner: null,
+-        updateStatusCheckBanner: null,
+-        recordedUpdateAttempt: null,
++          : updateHistory;
++        updateAttempt = attempt;
++        runId = null;
++        updateRequestPhase = "requesting";
++        setCurrentFailure(null);
++        snapshot = { ...snapshot, ...emptyUpdateOutcome };
+       };
++      updateRequestPhase = "draining";
+       publish();
+       const isCurrent = () => generation === updateRunGeneration && isCurrentClient(client);
++      const canAdmit = () =>
++        isCurrent() &&
++        !snapshot.updateSchedule?.install?.host &&
++        snapshot.updateSchedule?.campaign?.state !== "applying" &&
++        snapshot.updateRun?.status !== "running" &&
++        (runId === null || runId === snapshot.updateRun?.runId);
+       try {
+         // The published interlock suspends new config writes; drain existing writes before admission.
+         await hooks.drainConfigWrites?.();
+-        if (!isCurrent() || snapshot.updateSchedule?.campaign?.state === "applying") {
++        if (!canAdmit()) {
+           return;
+         }
++        retirePreviousOutcome();
+         const response = await client.request<UpdateRunResponse>(
+           "update.run",
+           sessionKey ? { sessionKey } : {},
+@@ -634,6 +650,12 @@ export function createApplicationUpdateOverlays(
+         }
+       } catch (error) {
+         if (isCurrent()) {
++          if (updateRequestPhase === "draining") {
++            if (!canAdmit()) {
++              return;
++            }
++            retirePreviousOutcome();
++          }
+           publishError(error);
+           // A correlated rejection is the outcome of this request. Only transport
+           // loss after send needs discovery; retained history cannot replace a refusal.
+@@ -643,7 +665,7 @@ export function createApplicationUpdateOverlays(
+         }
+       } finally {
+         if (isCurrent()) {
+-          updateRequestRunning = false;
++          updateRequestPhase = null;
+           publish(true);
+         }
+       }
+diff --git a/ui/src/app/update-confirmation.runtime.test.ts b/ui/src/app/update-confirmation.runtime.test.ts
+index 3d620b561faf89c8212df2303f19a1378ae8272a..7d2071bbaf41fda435a014b39d30a58f09198422 100644
+--- a/ui/src/app/update-confirmation.runtime.test.ts
++++ b/ui/src/app/update-confirmation.runtime.test.ts
+@@ -343,6 +343,95 @@ it("keeps a repeated request from stacking a second confirmation or update", asy
+   expect(first.startGatewayUpdate).toHaveBeenCalledOnce();
+ });
+
++it.each(["host before confirmation", "host during drain", "disconnect during drain"] as const)(
++  "retains the previous failed run when a retry is cancelled: %s",
++  async (trigger) => {
++    const drain = createDeferred();
++    const previous = createUpdateRunFixture({
++      status: "failed",
++      phase: "finished",
++      finishedAtMs: 3_000,
++      reason: "build-failed",
++    });
++    let schedule: UpdateScheduleState = { channel: "stable", autoEnabled: false };
++    const request = vi.fn<RequestFn>(async (method) =>
++      method === "update.status" ? { lastRun: previous, schedule } : {},
++    );
++    const harness = updateRunHarness(request);
++    const overlays = createApplicationOverlays(harness.gateway, {
++      drainConfigWrites: () => drain.promise,
++    });
++    const expectPreviousFailure = (connected = true) =>
++      expect(overlays.snapshot).toMatchObject({
++        updateRun: previous,
++        recordedUpdateAttempt: { reason: "build-failed" },
++        diagnosableUpdateFailureId: connected ? previous.runId : null,
++        reportableUpdateFailureId: previous.runId,
++      });
++    let operation: Promise<void> | undefined;
++    const settled = confirmAndStartUpdateRuntime({
++      isCurrentTarget: overlays.captureUpdateTarget(),
++      startGatewayUpdate: () => {
++        operation = overlays.runUpdate();
++      },
++      watchUpdateProgress: createUpdateProgressWatcher({ gateway: harness.gateway, overlays }),
++      updateAvailable: UPDATE_AVAILABLE,
++      updateSchedule: null,
++      viaNativeApp: false,
++    });
++    try {
++      const { modal } = await getRenderedModalDialog(document.body);
++      await waitForSolid(() => expectPreviousFailure());
++      const statusReads = () => request.mock.calls.filter(([method]) => method === "update.status");
++      const initialReads = statusReads().length;
++      if (trigger !== "host before confirmation") {
++        findButton("Update and restart").click();
++        expect(overlays.snapshot.updateRunning).toBe(true);
++      }
++      schedule = {
++        channel: "stable",
++        autoEnabled: false,
++        install: {
++          kind: "host",
++          host: {
++            owner: "macos-app",
++            displayName: "OpenClaw.app",
++            updateHint: "Update the app.",
++          },
++        },
++      };
++      if (trigger === "disconnect during drain") {
++        harness.update({ phase: "reconnecting" });
++      } else {
++        harness.emitEvent("update.available", { schedule });
++      }
++      if (trigger === "host before confirmation") {
++        findButton("Update and restart").click();
++      } else if (trigger === "host during drain") {
++        flush();
++        expect(modal.textContent).toContain("Starting update…");
++        expect(modal.querySelector(".update-run-view")).toBeNull();
++      }
++      drain.resolve();
++      await operation;
++      expect(request.mock.calls.map(([method]) => method)).not.toContain("update.run");
++      expect(document.querySelector("openclaw-modal-dialog")).toBeNull();
++      expectPreviousFailure(trigger !== "disconnect during drain");
++      expect(statusReads()).toHaveLength(initialReads);
++      if (trigger === "disconnect during drain") {
++        harness.update({ phase: "connected" });
++      }
++      await overlays.refreshUpdateStatus();
++      expectPreviousFailure();
++    } finally {
++      drain.resolve();
++      document.querySelector("openclaw-modal-dialog")?.dispatchEvent(new Event("modal-cancel"));
++      await settled;
++      overlays.dispose();
++    }
++  },
++);
++
+ it("shows a simple starting state until the progress report arrives", async () => {
+   const drain = createDeferred();
+   const accepted = createDeferred<{ runId: string }>();
+@@ -649,6 +738,77 @@ it.each([
+   },
+ );
+
++it.each([false, true])("offers a host-owned retry only with a native route: %s", async (native) => {
++  const run = createUpdateRunFixture({
++    status: "failed",
++    phase: "finished",
++    finishedAtMs: 4_000,
++    reason: "build-failed",
++  });
++  const stream = createProgressStream({ run, hostManaged: true });
++  const postMessage = installNativeBridge();
++  const prepareRetry = vi.fn(async () => null);
++  const { settled, startGatewayUpdate } = startUpdate({
++    existingRun: run,
++    prepareRetry,
++    ...(native ? { prepareGatewayFallback: prepareRetry } : {}),
++    watchUpdateProgress: stream.watchUpdateProgress,
++    onCheckStatus: vi.fn(async () => true),
++    onReviewUpdate: vi.fn(),
++  });
++  const { modal } = await getRenderedModalDialog(document.body);
++  const retry = [...modal.querySelectorAll("button")].find(
++    (button) => button.textContent?.trim() === "Retry update",
++  );
++  expect(Boolean(retry)).toBe(native);
++  expect(findButton("Check status").disabled).toBe(false);
++  expect(findButton("Review update").disabled).toBe(false);
++  if (native) {
++    findButton("Retry update").click();
++    flush();
++    findButton("Update Mac app and restart").click();
++    expect(postMessage).toHaveBeenCalledOnce();
++  } else {
++    findButton("Close").click();
++  }
++  await settled;
++  expect(prepareRetry).not.toHaveBeenCalled();
++  expect(startGatewayUpdate).not.toHaveBeenCalled();
++});
++
++it("keeps diagnostics without a connection error when retry discovers host ownership", async () => {
++  const run = createUpdateRunFixture({
++    status: "failed",
++    phase: "finished",
++    finishedAtMs: 4_000,
++    reason: "build-failed",
++  });
++  const stream = createProgressStream({ run });
++  const prepareRetry = vi.fn(async () => {
++    await stream.push({ run, hostManaged: true });
++    return null;
++  });
++  const { settled, startGatewayUpdate } = startUpdate({
++    existingRun: run,
++    prepareRetry,
++    watchUpdateProgress: stream.watchUpdateProgress,
++    onCheckStatus: vi.fn(async () => true),
++    onReviewUpdate: vi.fn(),
++  });
++  const { modal } = await getRenderedModalDialog(document.body);
++  findButton("Retry update").click();
++  await flushMicrotasks();
++  flush();
++  expect(prepareRetry).toHaveBeenCalledOnce();
++  expect(modal.textContent).not.toContain("Retry update");
++  expect(modal.textContent).not.toContain("Couldn’t refresh update status");
++  expect(findButton("Check status").disabled).toBe(false);
++  expect(findButton("Review update").disabled).toBe(false);
++  expect(startGatewayUpdate).not.toHaveBeenCalled();
++  findButton("Close").click();
++  await settled;
++});
++
+ it.each([
+   { status: "running", entry: "existing" },
+   { status: "failed", entry: "existing" },
+diff --git a/ui/src/app/update-confirmation.runtime.tsx b/ui/src/app/update-confirmation.runtime.tsx
+index 357df1873fa26f7a9a0316fdb9c1c52d37d448f4..8e693c2c630dbe974ef778fa73a3a13d9895ced6 100644
+--- a/ui/src/app/update-confirmation.runtime.tsx
++++ b/ui/src/app/update-confirmation.runtime.tsx
+@@ -143,6 +143,17 @@ export async function confirmAndStartUpdateRuntime(
+     };
+     updateDialogOpen = true;
+
++    function hasNativeRoute() {
++      return Boolean(
++        (params.viaNativeApp || params.prepareGatewayFallback) && hasNativeUpdateBridge(),
++      );
++    }
++
++    function canRetry() {
++      const hostManaged = latestProgress?.hostManaged ?? Boolean(updateSchedule?.install?.host);
++      return !hostManaged || (hasNativeRoute() && params.canStartNativeUpdate?.() === true);
++    }
++
+     function readView() {
+       const current = phase;
+       const route = viaNativeApp
+@@ -185,6 +196,7 @@ export async function confirmAndStartUpdateRuntime(
+         working,
+         finished,
+         failed,
++        canRetry: failed && canRetry(),
+         statusRead,
+         readError,
+         showRecovery,
+@@ -358,7 +370,7 @@ export async function confirmAndStartUpdateRuntime(
+                       )}
+                     </button>
+                   </Show>
+-                  <Show when={view.failed}>
++                  <Show when={view.canRetry}>
+                     <button
+                       type="button"
+                       class="btn primary"
+@@ -396,6 +408,9 @@ export async function confirmAndStartUpdateRuntime(
+           return false;
+         }
+         if (!target) {
++          if (phase.kind !== "confirm" && !canRetry()) {
++            return false;
++          }
+           throw new Error(t("updates.dialog.statusNotRefreshed"));
+         }
+         ({ updateAvailable, updateSchedule } = target);
+@@ -424,11 +439,7 @@ export async function confirmAndStartUpdateRuntime(
+     }
+
+     function restoreNativeOwner(): "unchanged" | "restored" | "denied" {
+-      if (
+-        (!params.viaNativeApp && !params.prepareGatewayFallback) ||
+-        viaNativeApp ||
+-        !hasNativeUpdateBridge()
+-      ) {
++      if (viaNativeApp || !hasNativeRoute()) {
+         return "unchanged";
+       }
+       if (!checkNativePermission()) {
+@@ -440,13 +451,13 @@ export async function confirmAndStartUpdateRuntime(
+     }
+
+     async function retry() {
+-      if (checkingStatus || latestProgress?.connected === false || !retainTarget()) {
++      if (checkingStatus || latestProgress?.connected === false || !retainTarget() || !canRetry()) {
+         return;
+       }
+       if (restoreNativeOwner() === "denied") {
+         return;
+       }
+-      if (prepareRetry && !(await refreshTarget(prepareRetry))) {
++      if (prepareRetry && (!(await refreshTarget(prepareRetry)) || !canRetry())) {
+         return;
+       }
+       phase = { kind: "confirm" };
+@@ -543,6 +554,15 @@ export async function confirmAndStartUpdateRuntime(
+         if (phase.kind === "confirm") {
+           return;
+         }
++        if (phase.kind === "working") {
++          if (!retainTarget()) {
++            return;
++          }
++          if (progress.hostManaged && !progress.busy) {
++            close();
++            return;
++          }
++        }
+         if (progress.run && (!staleFailure || progress.run.status === "running")) {
+           sawBusy = true;
+           phase = { kind: "run", run: progress.run };
+diff --git a/ui/src/app/update-confirmation.ts b/ui/src/app/update-confirmation.ts
+index f2f414c8c01ec3f34c97b8e4b9050f4b5732b702..1dc90919b3583270f1d2ecb62623d21ce639eec5 100644
+--- a/ui/src/app/update-confirmation.ts
++++ b/ui/src/app/update-confirmation.ts
+@@ -12,6 +12,7 @@ export type UpdateProgress = {
+   /** An update request, run, or outcome reconciliation is still pending. */
+   busy: boolean;
+   connected: boolean;
++  hostManaged?: boolean;
+   /** Set once the update produced a definitive failure. */
+   failure: string | null;
+   /** Reading fresh progress failed; the retained run remains authoritative. */
+@@ -27,6 +28,7 @@ export function createUpdateProgressWatcher(context: {
+   overlays: {
+     snapshot: {
+       updateRun: UpdateRunRecord | null;
++      updateSchedule: UpdateScheduleState | null;
+       updateRunning: boolean;
+       updateReconciliationPending: boolean;
+       updateStatusBanner: { tone: string; text: string; source?: "read" } | null;
+@@ -43,6 +45,7 @@ export function createUpdateProgressWatcher(context: {
+         run: update.updateRun,
+         busy: update.updateRunning || update.updateReconciliationPending,
+         connected: context.gateway.snapshot.phase === "connected",
++        hostManaged: Boolean(update.updateSchedule?.install?.host),
+         failure: banner && banner.tone !== "info" && banner.source !== "read" ? banner.text : null,
+         readError:
+           update.updateStatusCheckBanner?.text ?? (banner?.source === "read" ? banner.text : null),
+diff --git a/ui/src/i18n/locales/en-settings.ts b/ui/src/i18n/locales/en-settings.ts
+index e4f780aef8c9bfa911a03221ff51553657579bd1..0cfac69521d3b4fcac1de56242ec10addf8bcd95 100644
+--- a/ui/src/i18n/locales/en-settings.ts
++++ b/ui/src/i18n/locales/en-settings.ts
+@@ -1450,6 +1450,7 @@ const enSettings = {
+     installKind: {
+       package: "Package",
+       git: "Git checkout",
++      host: "Externally managed",
+       unknown: "Unknown",
+     },
+     page: {
+@@ -1508,6 +1509,9 @@ const enSettings = {
+       available: "Update available {target}",
+       upToDate: "Up to date",
+       statusUnavailable: "Update status unavailable",
++      hostManagedStatus: "Managed by {name}",
++      hostManagedTitle: "Update Gateway",
++      hostManagedDescription: "Managed by {name}. {hint}",
+       gitCommitAhead: "{count} commit ahead of tracked upstream",
+       gitCommitsAhead: "{count} commits ahead of tracked upstream",
+       gitDiverged: "Diverged · {ahead} ahead, {behind} behind",
+diff --git a/ui/src/pages/config/updates-actions.test.tsx b/ui/src/pages/config/updates-actions.test.tsx
+index 2362cbbd90f7add93b13236535e3b1eafa1ca833..0c7c75664b403fef514971d70ed3d45e5e259eca 100644
+--- a/ui/src/pages/config/updates-actions.test.tsx
++++ b/ui/src/pages/config/updates-actions.test.tsx
+@@ -96,19 +96,48 @@ it("offers retry after rollback without telling the user to diagnose before retr
+   expect(onUpdateNow).toHaveBeenCalledOnce();
+ });
+
+-it("shows a failed confirmation load and retries the command", async () => {
+-  const onUpdateNow = vi
+-    .fn<() => Promise<void>>()
+-    .mockRejectedValueOnce(new Error("Confirmation unavailable"))
+-    .mockResolvedValue(undefined);
+-  renderUpdates({ onUpdateNow });
+-  row("Update Gateway…").querySelector<HTMLButtonElement>("button")!.click();
+-  const alert = () => container.querySelector('[role="alert"]');
+-  await waitForSolid(() => expect(alert()?.textContent).toContain("Confirmation unavailable"));
+-  container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click();
+-  await waitForSolid(() => expect(alert()).toBeNull());
+-  expect(onUpdateNow).toHaveBeenCalledTimes(2);
+-});
++it.each([false, true])(
++  "retries a failed confirmation only while self-managed (host refresh: %s)",
++  async (hostRefresh) => {
++    const onUpdateNow = vi
++      .fn<() => Promise<void>>()
++      .mockRejectedValueOnce(new Error("Confirmation unavailable"))
++      .mockResolvedValue(undefined);
++    const commandScope = {};
++    renderUpdates({ commandScope, onUpdateNow });
++    row("Update Gateway…").querySelector<HTMLButtonElement>("button")!.click();
++    const alert = () => container.querySelector('[role="alert"]');
++    await waitForSolid(() => expect(alert()?.textContent).toContain("Confirmation unavailable"));
++    if (hostRefresh) {
++      renderUpdates({
++        commandScope,
++        onUpdateNow,
++        update: {
++          updateSchedule: {
++            channel: "stable",
++            autoEnabled: false,
++            install: {
++              kind: "host",
++              host: {
++                owner: "macos-app",
++                displayName: "OpenClaw.app",
++                updateHint: "Update the app.",
++              },
++            },
++          },
++        },
++      });
++      expect(row("Update Gateway").textContent).toContain("Update the app.");
++      expect(alert()?.textContent).toContain("Confirmation unavailable");
++      expect(alert()!.querySelector("button")).toBeNull();
++      expect(onUpdateNow).toHaveBeenCalledOnce();
++      return;
++    }
++    container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click();
++    await waitForSolid(() => expect(alert()).toBeNull());
++    expect(onUpdateNow).toHaveBeenCalledTimes(2);
++  },
++);
+
+ it("keeps native automatic-update intent until acknowledgement and permits retry after failure", async () => {
+   const snapshot = createNativeDeviceSettingsSnapshot();
+diff --git a/ui/src/pages/config/updates-recorded-attempt.tsx b/ui/src/pages/config/updates-recorded-attempt.tsx
+index 52ab594f933c7c1e24fadb3058cb574801bab9d1..528bf1955745b9ca978c972decc6495a701ddc39 100644
+--- a/ui/src/pages/config/updates-recorded-attempt.tsx
++++ b/ui/src/pages/config/updates-recorded-attempt.tsx
+@@ -122,7 +122,7 @@ export function RecordedAttempt(
+                     {t("updates.page.diagnoseFailure")}
+                   </button>
+                 </Show>
+-                <Show when={failed()}>
++                <Show when={failed() && !props.update.updateSchedule?.install?.host}>
+                   <button
+                     class="btn btn--sm primary"
+                     type="button"
+diff --git a/ui/src/pages/config/updates-status.tsx b/ui/src/pages/config/updates-status.tsx
+index 3bc86b7fcf22f407792ab98566400fee767aa57f..2431f050eefe1ec9312ec0107aa6b23f02b1476b 100644
+--- a/ui/src/pages/config/updates-status.tsx
++++ b/ui/src/pages/config/updates-status.tsx
+@@ -53,6 +53,10 @@ export function UpdatesStatus(props: UpdatesViewProps & { checking: boolean }) {
+             ? "warn"
+             : "accent";
+       label = props.update.updateStatusBanner.text;
++    } else if (props.update.updateSchedule?.install?.host) {
++      label = t("updates.page.hostManagedStatus", {
++        name: props.update.updateSchedule.install.host.displayName,
++      });
+     } else if (props.update.updateSchedule?.install?.kind === "git") {
+       const git = props.update.updateSchedule.install.git;
+       if (!git) {
+diff --git a/ui/src/pages/config/updates.test.ts b/ui/src/pages/config/updates.test.ts
+index 21087aced241a1492328f32b6accf83874b5d521..9a8111ae9669df0ca64e0cb52335181b85e5fbe4 100644
+--- a/ui/src/pages/config/updates.test.ts
++++ b/ui/src/pages/config/updates.test.ts
+@@ -166,6 +166,43 @@ describe("renderUpdates", () => {
+     expect(retry.title).toBe(title);
+   });
+
++  it.each([false, true])(
++    "shows the owning app's guidance instead of a Gateway update action (previous failure: %s)",
++    (previousFailure) => {
++      renderUpdates({
++        update: {
++          updateRun: previousFailure ? failedRun() : null,
++          updateSchedule: {
++            channel: "stable",
++            autoEnabled: false,
++            install: {
++              kind: "host",
++              host: {
++                owner: "macos-app",
++                displayName: "OpenClaw.app",
++                updateHint: "Update OpenClaw.app to update this Gateway.",
++              },
++            },
++          },
++          updateAvailable: null,
++        },
++      });
++
++      expect(text("Status")).toContain("Managed by OpenClaw.app");
++      expect(text("Status")).not.toContain("Update status unavailable");
++      const guidance = row("Update Gateway");
++      expect(guidance.textContent).toContain(
++        "Managed by OpenClaw.app. Update OpenClaw.app to update this Gateway.",
++      );
++      expect(guidance.querySelector("button")).toBeNull();
++      expect(container.textContent).not.toContain("Update Gateway…");
++      expect(container.textContent).not.toContain("Retry update");
++      if (previousFailure) {
++        expect(container.textContent).toContain("Check status");
++      }
++    },
++  );
++
+   it.each(["Update Gateway…", "Retry update"])(
+     "dispatches %s to the latest handler without replacing the button",
+     (label) => {
+diff --git a/ui/src/pages/config/updates.tsx b/ui/src/pages/config/updates.tsx
+index f4e8aa6f1d077b5fa294c3503aae02f9fa1b1270..341d338020dcb17e789db8a5dc1f5c74b0195113 100644
+--- a/ui/src/pages/config/updates.tsx
++++ b/ui/src/pages/config/updates.tsx
+@@ -623,32 +623,48 @@ function GatewayUpdates(props: UpdatesViewProps) {
+         <Show when={!run()}>
+           <CommitList {...props} />
+         </Show>
+-        <SettingsRow
+-          title={t("updates.page.updateNow")}
+-          description={t(
+-            formatUpdateTargetLabel(props.update.updateSchedule, props.update.updateAvailable)
+-              ? "updates.page.updateNowDescription"
+-              : "updates.page.noKnownUpdateDescription",
+-          )}
+-          control={
+-            <button
+-              type="button"
+-              class="btn"
+-              title={updateButtonTitle()}
+-              disabled={
+-                confirming() ||
+-                props.updateBusy ||
+-                props.update.updateStatusRefreshing ||
+-                !props.canUpdate ||
+-                checkRequired()
++        {/* The owning app updates this Gateway; a Gateway update here would only be refused. */}
++        <Show
++          when={props.update.updateSchedule?.install?.host}
++          fallback={
++            <SettingsRow
++              title={t("updates.page.updateNow")}
++              description={t(
++                formatUpdateTargetLabel(props.update.updateSchedule, props.update.updateAvailable)
++                  ? "updates.page.updateNowDescription"
++                  : "updates.page.noKnownUpdateDescription",
++              )}
++              control={
++                <button
++                  type="button"
++                  class="btn"
++                  title={updateButtonTitle()}
++                  disabled={
++                    confirming() ||
++                    props.updateBusy ||
++                    props.update.updateStatusRefreshing ||
++                    !props.canUpdate ||
++                    checkRequired()
++                  }
++                  onClick={() => void updateNow()}
++                >
++                  <Icon name="download" />
++                  {props.updateBusy ? t("updates.page.updating") : t("updates.page.updateNow")}
++                </button>
+               }
+-              onClick={() => void updateNow()}
+-            >
+-              <Icon name="download" />
+-              {props.updateBusy ? t("updates.page.updating") : t("updates.page.updateNow")}
+-            </button>
++            />
+           }
+-        />
++        >
++          {(host) => (
++            <SettingsRow
++              title={t("updates.page.hostManagedTitle")}
++              description={t("updates.page.hostManagedDescription", {
++                name: host().displayName,
++                hint: host().updateHint,
++              })}
++            />
++          )}
++        </Show>
+       </SettingsSection>
+       <p class="settings-page__hint">
+         <a href="https://docs.openclaw.ai/install/update-troubleshooting" target="_blank">
+@@ -659,13 +675,15 @@ function GatewayUpdates(props: UpdatesViewProps) {
+         fallback={(error, reset) => (
+           <InlineAlert tone="danger" role="alert">
+             {formatUiError(error())}
+-            <RetryAction
+-              type="button"
+-              onRetry={() => {
+-                reset();
+-                void updateNow();
+-              }}
+-            />
++            <Show when={!props.update.updateSchedule?.install?.host}>
++              <RetryAction
++                type="button"
++                onRetry={() => {
++                  reset();
++                  void updateNow();
++                }}
++              />
++            </Show>
+           </InlineAlert>
+         )}
+       >

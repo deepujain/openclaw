@@ -1,0 +1,11 @@
+{
+  "state": "ready",
+  "previousTree": "a7beacc8f753315171572f3fa6db10f6463fafc8",
+  "sourceTree": "09633db34789c8ccc85b08cd38604756728d80e5",
+  "deltaSha256": "db6b43ca0376362cfd49bb0413186f6f60c2d40686dcb0660b31308bca6d8c54",
+  "cases": [
+    {"finding":"dev-retired-during-lookup","file":"src/infra/update-startup-refresh.test.ts","title":"does not restore a retired countdown after a pending Git commit lookup","line":325,"messageContains":"to match object"},
+    {"finding":"stable-null-sha-no-error","file":"src/gateway/server-methods/update-status-schedule.test.ts","title":"does not report a successful Stable package refresh after missing-head-without-error","line":527,"messageContains":"to be called once with arguments"},
+    {"finding":"host-event-during-failure-format","file":"ui/src/app/overlays-update-status-responses.test.ts","title":"keeps host ownership and failed-run diagnostics when status settles before config writes drain","line":130,"messageContains":"length"}
+  ]
+}

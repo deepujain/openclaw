@@ -1,110 +1,220 @@
 #!/usr/bin/env bash
 set -euo pipefail
-side=${1:?expected base or candidate}
-case "$side" in base|candidate) ;; *) exit 2;; esac
-base=b0f0d4a3f9c1426a1501e97dee51546b7d4ddcec
-head=7c7d4514405ea59b21f31b68b26b0dcfdca964e0
-parent=d5c8befeec1f17c437969e3ec983144e4edf847c
+
+die() { printf 'proof: %s\n' "$*" >&2; exit 1; }
+[[ $(pwd -P) == /work && ${BASH_SOURCE[0]} == /proof/validate.sh && -f /.dockerenv && $EUID != 0 ]] ||
+  die 'run only in the disposable, unprivileged proof container'
+if [[ $# == 1 && ( $1 == setup || $1 == base || $1 == previous || $1 == candidate ) ]]; then
+  exec /usr/bin/env -i HOME=/work/home PATH=/usr/local/bin:/usr/bin:/bin CI=true NO_COLOR=1 \
+    LC_ALL=C.UTF-8 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    /bin/bash /proof/validate.sh --clean-env "$1"
+fi
+[[ $# == 2 && $1 == --clean-env && ( $2 == setup || $2 == base || $2 == previous || $2 == candidate ) ]] || die 'invalid proof stage'
+side=$2
+umask 077
 validator=packages/gateway-protocol/src/compiled/protocol.generated/predicates.js
-actions=ui/src/pages/config/updates-actions.test.tsx
 updates=ui/src/pages/config/updates.test.ts
-mkdir -m 700 "$HOME"
-git init -q source
-cd source
-git config user.name 'Deepak Jain'
-git config user.email 'deepujain@gmail.com'
-git fetch --no-tags --depth=1 https://github.com/openclaw/openclaw.git "$base"
-test "$(git rev-parse FETCH_HEAD)" = "$base"
-git checkout -q --detach "$base"
-if [[ $side == candidate ]]; then
-  git fetch --no-tags --depth=2 https://github.com/deepujain/openclaw.git "$head"
-  test "$(git rev-parse FETCH_HEAD)" = "$head"
-  test "$(git rev-parse "$head^")" = "$parent"
-  git checkout -q --detach "$head"
-  if git rebase --onto "$base" "$parent"; then echo 'Expected conflicts on the pinned inputs.' >&2; exit 1; fi
-  test "$(git rev-parse HEAD)" = "$base" && test "$(git rev-parse REBASE_HEAD)" = "$head" || exit 1
-  test "$(git diff --name-only --diff-filter=U)" = "$(printf '%s\n' "$validator" "$actions" "$updates")"
-  git checkout --ours -- "$updates" "$actions"
-fi
-printf '%s  %s\n' ed921dc2aed45b385554422d25abedea959ba630e194b39cb2f758edaba05f8b /proof/ui-resolutions.patch | sha256sum -c -
-git apply --check /proof/ui-resolutions.patch
-git apply /proof/ui-resolutions.patch
-git add -- "$updates" "$actions"
-test "$(git rev-parse ":$actions")" = 0c7c75664b403fef514971d70ed3d45e5e259eca
-test "$(git rev-parse ":$updates")" = 9a8111ae9669df0ca64e0cb52335181b85e5fbe4
-if [[ $side == candidate ]]; then
-  test "$(git diff --name-only --diff-filter=U)" = "$validator"
-  git checkout --ours -- "$validator"
-fi
-export PROTOCOL_SINCE_BASE_SHA="$base" PNPM_CONFIG_STORE_DIR=/work/store PNPM_CONFIG_PACKAGE_IMPORT_METHOD=hardlink PNPM_CONFIG_FROZEN_LOCKFILE=true
+
+declare -A pins=()
+while IFS= read -r line || [[ -n $line ]]; do
+  [[ $line =~ ^(BASE_SHA|HEAD_SHA|SOURCE_TREE)=([0-9a-f]{40})$ ||
+     $line =~ ^(SOURCE_SHA256|REGRESSION_SHA256)=([0-9a-f]{64})$ ]] || die 'invalid literal in pins.env'
+  key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+  [[ ! ${pins[$key]+present} ]] || die "duplicate pin: $key"
+  pins[$key]=$value
+done < /proof/pins.env
+[[ ${#pins[@]} == 5 ]] || die 'incomplete pins.env'
+base=${pins[BASE_SHA]} head=${pins[HEAD_SHA]} previous=${pins[SOURCE_TREE]}
+[[ $base == b474c450671a20d838020d6ba664c7f355b623c2 ]] || die 'unexpected base commit'
+printf '%s  %s\n' "${pins[SOURCE_SHA256]}" /proof/source.patch \
+  "${pins[REGRESSION_SHA256]}" /proof/regression.patch | sha256sum --check --strict -
+
+export PROTOCOL_SINCE_BASE_SHA="$base" PNPM_CONFIG_STORE_DIR=/work/store PNPM_CONFIG_PACKAGE_IMPORT_METHOD=hardlink
 export PATH="$HOME/tools/node_modules/.bin:$PATH"
-npm install --prefix "$HOME/tools" --no-audit --no-fund pnpm@12.15.0 bun@1.4.4
-node --version; pnpm --version
-time pnpm install --frozen-lockfile
-if [[ $side == candidate ]]; then
-  time pnpm gateway:validators:gen
+if [[ $side == setup ]]; then
+  mkdir -m 700 /work/home /work/source
+  cd /work/source
+  git init -q
+  git -c credential.helper= fetch --no-tags --depth=1 https://github.com/openclaw/openclaw.git "$base"
+  [[ $(git rev-parse FETCH_HEAD) == "$base" ]] || die 'base fetch mismatch'
+  git checkout -q --detach "$base"
+  npm install --prefix "$HOME/tools" --no-audit --no-fund pnpm@12.15.0 bun@1.4.4
+  node --version; pnpm --version
+  pnpm install --frozen-lockfile
+  exit
+fi
+[[ $(ls -1 /sys/class/net) == lo ]] || die 'product evaluation requires --network none'
+[[ -d /result && -z $(ls -A /result) ]] || die 'expected an empty result mount'
+cd /work/source
+source_tree=$(python3 -I /proof/round2.py source)
+base_tree=$(git rev-parse "$base^{tree}")
+git apply --index /proof/regression.patch
+[[ $(git diff --cached --name-status --no-renames "$base") == $'M\t'"$updates" ]] || die 'regression patch must modify only updates.test.ts'
+regression_blob=$(git rev-parse ":$updates")
+git restore --source="$base" --staged --worktree -- "$updates"
+
+check_tree() {
+  [[ $(git write-tree) == "$1" && $(git rev-parse HEAD) == "$base" ]] || die 'index or checkout changed'
+  git diff --exit-code --
+  git diff --cached --check "$base"
+  local untracked
+  untracked=$(git ls-files --others --exclude-standard)
+  [[ -z $untracked ]] || die "unexpected untracked source: $untracked"
+}
+check_tree "$base_tree"
+tree=$base_tree
+if [[ $side != base ]]; then
+  git apply --index /proof/source.patch
+  check_tree "$previous"
+  [[ $(git diff --cached --name-only --no-renames "$base" | wc -l) -eq 20 ]] || die 'expected the 20-file base diff'
+  [[ $(git rev-parse ":$updates") == "$regression_blob" ]] || die 'candidate and regression tests differ'
+  git diff --cached --exit-code "$base" -- "$validator"
+  git apply --index /proof/round2.patch
+  check_tree "$source_tree"
+  [[ $(git diff --name-only --no-renames "$base" "$source_tree" | wc -l) -eq 21 ]] || die 'expected a 21-file candidate source diff'
+  git diff --exit-code "$previous" "$source_tree" -- "$validator"
+  input_tree=$source_tree
+  if [[ $side == previous ]]; then
+    git read-tree --reset -u "$previous"
+    input_tree=$previous
+    check_tree "$input_tree"
+  fi
+  pnpm gateway:validators:gen
+  [[ $(git diff --name-only) == "$validator" ]] || die 'expected only the generated predicates to change'
   git add -- "$validator"
-  test -z "$(git ls-files --unmerged)"
-  git diff --exit-code; git diff --cached --check "$base"
   tree=$(git write-tree)
+  blob=$(git rev-parse ":$validator")
+  [[ $blob != "$(git rev-parse "$base:$validator")" ]] || die 'validator bytes unchanged'
   (
-    export GIT_INDEX_FILE=/work/compare.index
+    export GIT_INDEX_FILE=/work/projection.index
     git read-tree "$tree"
     git ls-tree "$base" -- "$validator" | git update-index --index-info
-    test "$(git write-tree)" = 8932583b49e7df299e742a8fd6b04f3f5e6ea504
+    [[ $(git write-tree) == "$input_tree" ]] || die 'generated tree does not project to input tree'
   )
-  blob=$(git rev-parse ":$validator")
-  test "$blob" != "$(git rev-parse "$base:$validator")"
-  test "$blob" != "$(git rev-parse "$head:$validator")"
-  test "$tree" = 0ea8cb4d0192111ffa234d77fe63a01bbe0c20af
-  test "$blob" = efdf8e8442a7087e14e856b04d02932b7dcbbfac
-  python3 -IB /proof/review.py red-then-apply
-  pins=$(python3 -IB /proof/review.py pins)
-  read -r tree blob <<< "$pins"
-  test "$(git write-tree)" = "$tree"
-  test "$(git rev-parse ":$validator")" = "$blob"
-  time pnpm gateway:validators:check
-  time pnpm protocol:check
-  git diff --exit-code
-  time python3 -IB /proof/review.py green
-else
-  code=0
-  pnpm test "$updates" --maxWorkers=1 --reporter=json --outputFile=/work/base-regression.json || code=$?
-  test "$code" -eq 1
-  node --input-type=module <<'REPORT'
-import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
-const report = JSON.parse(readFileSync('/work/base-regression.json', 'utf8'));
-const failures = report.testResults.flatMap(file => file.assertionResults).filter(test => test.status === 'failed');
-assert.equal(failures.length, 2);
-for (const flag of ['false', 'true']) {
-  const failure = failures.find(test => test.title === `shows the owning app's guidance instead of a Gateway update action (previous failure: ${flag})`);
-  assert.ok(failure, `Missing expected host-ownership regression (${flag})`);
-  const reason = failure.failureMessages.join('\n');
-  assert.match(reason, /Managed by OpenClaw\.app/);
-  if (flag === 'false') assert.match(reason, /Update status unavailable/);
-  console.log(`BASE REGRESSION: ${failure.title}: ${reason.split('\n')[0]}`);
-}
-REPORT
-  git restore --source="$base" --staged --worktree -- "$actions" "$updates"
-  tree=$(git rev-parse "$base^{tree}")
+  pnpm gateway:validators:check
+  check_tree "$tree"
+  if [[ $side == previous ]]; then
+    python3 -I /proof/round2.py files > /work/round2-files
+    mapfile -t overlays < /work/round2-files
+    git restore --source="$source_tree" --staged --worktree -- "${overlays[@]}"
+  fi
+  tested_tree=$(git write-tree)
+  check_tree "$tested_tree"
+  python3 -I /proof/round2.py run "$side" "$tree" "$tested_tree"
+  check_tree "$tested_tree"
+  if [[ $side == previous ]]; then exit 0; fi
+  git cat-file blob "$blob" > /result/predicates.js
+  cmp -- "$validator" /result/predicates.js
+  (cd /result && sha256sum predicates.js > SHA256SUMS)
+  printf 'base=%s\nhead=%s\nsource_tree=%s\ntree=%s\nblob=%s\n' \
+    "$base" "$head" "$source_tree" "$tree" "$blob" > /result/tree.txt
 fi
+
+cat > /work/ownership-reporter.mjs <<'REPORTER'
+import {writeFileSync} from 'node:fs';
+export default class OwnershipReporter {
+  onTestRunEnd(modules, unhandled, reason) {
+    const evidence = modules.map(file => ({
+      path: file.moduleId,
+      suiteErrors: [file, ...file.children.allSuites()].flatMap(suite => Array.from(suite.errors(), error => error.message)),
+      tests: [...file.children.allTests()].map(test => ({
+        name: test.name, state: test.result().state,
+        hooks: Object.values(test.task.result?.hooks ?? {}),
+        errors: (test.result().errors ?? []).map(({name, message}) => ({name, message})),
+      })),
+    }));
+    writeFileSync('/work/ownership.json', JSON.stringify({reason, unhandled: unhandled.length, evidence}), {flag:'wx'});
+  }
+}
+REPORTER
+if [[ $side == base ]]; then
+  git apply --index /proof/regression.patch
+fi
+[[ $(git hash-object "$updates") == "$regression_blob" ]] || die 'not running the pinned regression bytes'
+status=0
+pnpm test "$updates" --maxWorkers=1 --reporter=default --reporter=/work/ownership-reporter.mjs || status=$?
+python3 -I - "$side" "$status" "$updates" <<'REGRESSION'
+import json, sys
+from pathlib import Path
+side, status, path = sys.argv[1:]
+red = side == 'base'
+run = json.loads(Path('/work/ownership.json').read_text())
+suite, = run['evidence']
+assert int(status) == int(red) and run['reason'] == ('failed' if red else 'passed'), (status, run['reason'])
+assert run['unhandled'] == 0 and suite['path'] == str(Path(path).resolve()) and not suite['suiteErrors'], suite['suiteErrors']
+titles = {f"shows the owning app's guidance instead of a Gateway update action (previous failure: {flag})" for flag in ('false', 'true')}
+tests = suite['tests']
+assert sorted(test['name'] for test in tests if test['name'] in titles) == sorted(titles), 'missing or duplicate ownership case'
+for test in tests:
+    assert all(hook == 'pass' for hook in test['hooks']), test
+    if red and test['name'] in titles:
+        assert test['state'] == 'failed', test
+        error, = test['errors']
+        assert error['name'] == 'AssertionError' and error['message'].startswith('expected ') and "to contain 'Managed by OpenClaw.app'" in error['message'], test
+        if test['name'].endswith('false)'):
+            assert 'Update status unavailable' in error['message'], test
+        print('Expected base assertion:', test['name'], error['message'])
+    else:
+        assert test['state'] == 'passed' and not test['errors'], test
+REGRESSION
+if [[ $side == base ]]; then
+  git restore --source="$base" --staged --worktree -- "$updates"
+else
+  git diff --cached --name-only --no-renames "$base" -- '*.test.ts' '*.test.tsx' > /work/touched-tests
+  python3 -I /proof/round2.py files > /work/round2-files
+  while IFS= read -r file; do
+    if [[ $file == "$updates" ]] || grep -Fxq -- "$file" /work/round2-files; then continue; fi
+    pnpm test "$file" --maxWorkers=1
+  done < /work/touched-tests
+fi
+check_tree "$tree"
+
 node --import ./scripts/tsx.mjs --input-type=module - "$side" <<'VALIDATOR'
 import assert from 'node:assert/strict';
-import { isUpdateStatusResult } from './packages/gateway-protocol/src/compiled/protocol.generated/predicates.js';
-const reply = {sentinel:null, updateAvailable:null, schedule:{channel:'stable', autoEnabled:false,
-  install:{kind:'host', host:{owner:'macos-app', displayName:'OpenClaw.app', updateHint:'Update OpenClaw.app to update this Gateway.'}}}};
+import {isUpdateStatusResult} from './packages/gateway-protocol/src/compiled/protocol.generated/predicates.js';
+import {validateUpdateStatusResult} from './packages/gateway-protocol/src/index.js';
+const host = {owner:'macos-app', displayName:'OpenClaw.app', updateHint:'Update OpenClaw.app to update this Gateway.'};
+const reply = {sentinel:null, updateAvailable:null, schedule:{channel:'stable', autoEnabled:false, install:{kind:'host', host}}};
 assert.equal(isUpdateStatusResult(reply), process.argv[2] === 'candidate');
-reply.schedule.install.host.owner = 'unknown-owner';
+assert.equal(validateUpdateStatusResult(reply), process.argv[2] === 'candidate', 'public validator: valid host schedule');
+host.owner = 'unknown-owner';
 assert.equal(isUpdateStatusResult(reply), false);
+assert.equal(validateUpdateStatusResult(reply), false, 'public validator: invalid owner');
 VALIDATOR
-printf 'Building source tree %s (checkout HEAD %s); the candidate uses the resolved index.\n' "$tree" "$(git rev-parse HEAD)"
-time env NODE_OPTIONS=--max-old-space-size=8192 pnpm build:ci-artifacts
-git diff --exit-code; git diff --cached --check "$base"
-test "$(git write-tree)" = "$tree"
-if [[ $side == candidate ]]; then
-  test "$(git hash-object "$validator")" = "$blob"
-  git cat-file blob "$blob" > /result/predicates.js
-  (cd /result && sha256sum predicates.js > SHA256SUMS)
-  printf 'base=%s\nhead=%s\ntree=%s\nblob=%s\n' "$base" "$head" "$tree" "$blob" > /result/tree.txt
-fi
+
+scan=/result/exports-$side
+status=0
+pnpm deadcode:exports > /work/exports.stdout 2> "$scan.stderr" || status=$?
+printf '%d\n' "$status" > "$scan.exit"
+python3 -I - "$side" "$tree" "$scan" "$status" <<'SCAN'
+import json, re, sys
+from pathlib import Path
+side, tree, prefix, code = sys.argv[1:]
+stdout = Path('/work/exports.stdout').read_text(errors='replace')
+stderr = Path(prefix + '.stderr').read_text(errors='replace')
+text = re.sub(r'\x1b\[[0-9;]*m', '', stdout + '\n' + stderr)
+scans = {}
+for scope in ('production', 'full-tree', 'script'):
+    name = scope + ' unused-export scan'
+    clean = re.findall(r'^\[deadcode\] Knip ' + re.escape(name) + r' passed with 0 entries\.$', text, re.M)
+    findings = re.findall(r'^' + re.escape(name) + r':\nUnused exports are not allowed:\n((?:  [^\n]+: [^\n]+\n)+)Delete the exports or model their real production consumers in Knip\.$', text, re.M)
+    failed = re.search(r'^deadcode ' + re.escape(name) + r'\b', text, re.M)
+    outcome = 'scan_failure' if failed or len(clean) + len(findings) != 1 else 'findings' if findings else 'clean'
+    scans[name] = {'outcome': outcome, 'entries': [row.strip() for row in findings[0].splitlines()] if findings else []}
+states = {result['outcome'] for result in scans.values()}
+outcome = 'findings' if 'findings' in states else 'clean'
+if 'scan_failure' in states or int(code) != int(outcome == 'findings'):
+    outcome = 'scan_failure'
+report = {'side': side, 'tree': tree, 'command': 'pnpm deadcode:exports', 'exit': int(code), 'outcome': outcome, 'scans': scans, 'stdout': stdout}
+Path(prefix + '.json').write_text(json.dumps(report, ensure_ascii=True, indent=2) + '\n')
+print(f'{side} exports: {outcome} (exit {code}); compare paired evidence manually')
+if outcome == 'scan_failure':
+    sys.exit('incomplete or failed export scan; see stdout in report and raw stderr')
+SCAN
+
+check_tree "$tree"
+printf 'Building %s tree %s on detached base %s\n' "$side" "$tree" "$base"
+NODE_OPTIONS=--max-old-space-size=8192 pnpm build:ci-artifacts
+pnpm ui:build
+[[ -s openclaw.mjs && -s dist/control-ui/index.html && ( -s dist/entry.js || -s dist/entry.mjs ) ]] || die 'missing built browser-proof inputs'
+check_tree "$tree"

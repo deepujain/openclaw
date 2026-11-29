@@ -1,0 +1,226 @@
+diff --git a/src/gateway/server-methods/update-status-schedule.test.ts b/src/gateway/server-methods/update-status-schedule.test.ts
+index 0725b168a03feeb535f8802810b0378596a8e49b..01b8f5d2f8d4cd9793cefcb1c649fd1384aa4861 100644
+--- a/src/gateway/server-methods/update-status-schedule.test.ts
++++ b/src/gateway/server-methods/update-status-schedule.test.ts
+@@ -500,7 +500,7 @@ it("compares the new Dev checkout on the first refresh after losing the app mark
+   expect(install.mock.calls.map(([fetchRemoteGit]) => fetchRemoteGit)).toEqual([false, true]);
+ });
+
+-it.each(["switch-to-dev", "unreadable-head"] as const)(
++it.each(["switch-to-dev", "unreadable-head", "missing-head-without-error"] as const)(
+   "does not report a successful Stable package refresh after %s",
+   async (scenario) => {
+     let config = makeConfig("stable");
+@@ -516,7 +516,11 @@ it.each(["switch-to-dev", "unreadable-head"] as const)(
+       }
+       return discovered({
+         ...checkout,
+-        git: { ...checkout.git, sha: null, error: "cannot resolve HEAD" },
++        git: {
++          ...checkout.git,
++          sha: null,
++          ...(scenario === "unreadable-head" ? { error: "cannot resolve HEAD" } : {}),
++        },
+       });
+     });
+     const reply = await requestStatus(() => config, { refreshCheckout: true });
+diff --git a/src/infra/update-startup-refresh.test.ts b/src/infra/update-startup-refresh.test.ts
+index 5c904587e2bb24be65a56307d792fdf85db463e0..522eadada2152dba20697cd2ac3dcd9e4340aa54 100644
+--- a/src/infra/update-startup-refresh.test.ts
++++ b/src/infra/update-startup-refresh.test.ts
+@@ -309,6 +309,28 @@ describe("interactive Dev update discovery", () => {
+     });
+   });
+
++  it("does not restore a retired countdown after a pending Git commit lookup", async () => {
++    await runGatewayUpdateCheck({ cfg: autoConfig });
++    expect(campaign.getState()?.state).toBe("countdown");
++    const lookup = paused<Awaited<ReturnType<typeof resolveDevGitCommits>>>([]);
++    vi.mocked(resolveDevGitCommits).mockImplementationOnce(lookup.call);
++    const manual = refreshGatewayUpdateStatus(() => autoConfig).catch((error: unknown) => error);
++    await lookup.during(manual, async (resume) => {
++      mockDevGitStatus({ currentSha: "upstream-sha", behind: 0 });
++      await runGatewayUpdateCheck({ cfg: autoConfig });
++      const retired = getUpdateSchedule();
++      expect(retired?.install?.git?.status).toBe("current");
++      expect(retired?.target).toBeUndefined();
++      resume([]);
++      expect(await manual).toMatchObject({ message: expect.stringContaining("superseded") });
++      expect(getUpdateSchedule()).toBe(retired);
++      expect(getUpdateAvailable()).toBeNull();
++      expect(campaign.getState()).toBeUndefined();
++      await vi.advanceTimersByTimeAsync(60_000);
++      expect(runCampaignUpdate).not.toHaveBeenCalled();
++    });
++  });
++
+   it.each(["disabled policy", "current checkout"] as const)(
+     "does not reannounce a target retired by %s during the cooldown read",
+     async (retiredBy) => {
+diff --git a/src/infra/update-status-schedule.ts b/src/infra/update-status-schedule.ts
+index 15fc0fb40dd52ef73f891be362d97f6cc551a063..850994e40895991d1b4394774fdb91c01aaad5ac 100644
+--- a/src/infra/update-status-schedule.ts
++++ b/src/infra/update-status-schedule.ts
+@@ -36,7 +36,7 @@ function hasInstallIdentity(status: StartupInstallStatus["status"]): boolean {
+   return (
+     !status.error &&
+     status.installKind !== "unknown" &&
+-    (status.installKind !== "git" || Boolean(status.git && !status.git.error))
++    (status.installKind !== "git" || Boolean(status.git?.sha && !status.git.error))
+   );
+ }
+
+@@ -119,7 +119,8 @@ export function refreshGatewayUpdateStatus(getConfig: () => OpenClawConfig): Pro
+         const schedule = getUpdateSchedule();
+         const campaign = lifecycle.campaign?.getState();
+         const currentInstall = lifecycle.installStatus;
+-        const sameCheckout =
++        const sameCheckoutWithLiveTarget =
++          schedule?.target?.kind === "git" &&
+           observedInstall?.status.installKind === "git" &&
+           currentInstall?.status.installKind === "git" &&
+           observedInstall.root !== null &&
+@@ -127,7 +128,7 @@ export function refreshGatewayUpdateStatus(getConfig: () => OpenClawConfig): Pro
+         if (
+           campaign?.state === "applying" ||
+           !lifecycle.isCurrent() ||
+-          (currentInstall !== observedInstall && !sameCheckout) ||
++          (currentInstall !== observedInstall && !sameCheckoutWithLiveTarget) ||
+           normalizeUpdateChannel(getConfig().update?.channel) !== configured ||
+           signal.aborted ||
+           (campaign && (schedule?.channel !== channel || schedule.campaign?.id !== campaign.id)) ||
+diff --git a/ui/src/app/overlays-update-status-responses.test.ts b/ui/src/app/overlays-update-status-responses.test.ts
+index ef89ddc632c6947fc31a3acc905d6d874e685f73..27497c3802ad29b3a996c8d032df4466adb6668e 100644
+--- a/ui/src/app/overlays-update-status-responses.test.ts
++++ b/ui/src/app/overlays-update-status-responses.test.ts
+@@ -9,6 +9,9 @@ import {
+   gatewayTest,
+   automaticTest,
+   pendingReply,
++  requestCalls,
++  runTest,
++  settleAtCleanup,
+   updateHello,
+   updateStatusRequest,
+   updateSentinel,
+@@ -81,6 +84,62 @@ describe("application update status response ownership", () => {
+     });
+   });
+
++  it("keeps host ownership and failed-run diagnostics when status settles before config writes drain", async () => {
++    const failed = updateRunFixture({
++      status: "failed",
++      phase: "finished",
++      finishedAtMs: 3_000,
++      reason: "build-failed",
++    });
++    const formattingStarted = pendingReply<void>(undefined);
++    const resumeFormatting = pendingReply<void>(undefined);
++    const projectFailure = updateHelpers.projectUpdateRunFailure;
++    vi.spyOn(updateHelpers, "projectUpdateRunFailure").mockImplementationOnce(async (run) => {
++      formattingStarted.resolve();
++      await resumeFormatting.promise;
++      return projectFailure(run);
++    });
++    const drained = pendingReply<void>(undefined);
++    const drainConfigWrites = vi.fn(() => drained.promise);
++    const request = updateStatusRequest(() => ({}));
++    const { harness, overlays } = runTest(request, { drainConfigWrites });
++    await flushMicrotasks();
++    request.mockResolvedValueOnce({
++      lastRun: failed,
++      updateAvailable: { channel: "stable", currentVersion: "1.0.0", latestVersion: "2.0.0" },
++      schedule: automaticSchedule({ holdUntilMs: 90_000 }),
++    });
++    const refresh = overlays.refreshUpdateStatus("background");
++    await formattingStarted.promise;
++    const running = settleAtCleanup(overlays.runUpdate());
++    expect(drainConfigWrites).toHaveBeenCalledOnce();
++    const hostSchedule = {
++      channel: "stable",
++      autoEnabled: false,
++      install: {
++        kind: "host",
++        host: { owner: "macos-app", displayName: "OpenClaw.app", updateHint: "Update the app." },
++      },
++    };
++    harness.emitEvent("update.available", { updateAvailable: null, schedule: hostSchedule });
++    resumeFormatting.resolve();
++    await expect(refresh).resolves.toBe(true);
++    drained.resolve();
++    await running;
++
++    expect(requestCalls(request, "update.run")).toHaveLength(0);
++    expect(overlays.snapshot).toMatchObject({
++      updateRunning: false,
++      updateAvailable: null,
++      updateSchedule: hostSchedule,
++      heldUpdateCampaignId: null,
++      updateRun: failed,
++      recordedUpdateAttempt: { reason: "build-failed" },
++      diagnosableUpdateFailureId: failed.runId,
++      reportableUpdateFailureId: failed.runId,
++    });
++  });
++
+   it("finishes a fresh target check after campaign reconciliation emits an availability event", async () => {
+     const discovery = pendingReply({});
+     const available = {
+diff --git a/ui/src/app/overlays-updates.ts b/ui/src/app/overlays-updates.ts
+index b6b1d0d1eed7782edaa8419bea868356fdd2ecf5..d2289f20c05db0d3f9ba9cc6d9a7caf7b27e02bb 100644
+--- a/ui/src/app/overlays-updates.ts
++++ b/ui/src/app/overlays-updates.ts
+@@ -96,6 +96,8 @@ export function createApplicationUpdateOverlays(
+   let updateRequestPhase: "draining" | "requesting" | null = null;
+   let updateRunGeneration = 0;
+   let statusProjectionGeneration = 0;
++  let availabilityEventRevision = 0;
++  let scheduleEventRevision = 0;
+   let updateHoldInFlight = false;
+   let runId: string | null = null;
+   let updateHistory: UpdateHistory = { kind: "unknown" };
+@@ -319,13 +321,14 @@ export function createApplicationUpdateOverlays(
+     isCurrent: () => boolean,
+   ) => {
+     const generation = ++statusProjectionGeneration;
++    const eventRevisionAtReceipt = availabilityEventRevision;
+     const run = response.activeRun ?? response.lastRun;
+     const runFailure = run ? await projectUpdateRunFailure(run) : null;
+     // Newer status or a changed connection/grant can win the cold formatter load.
+     if (generation !== statusProjectionGeneration || !isCurrent()) {
+       return;
+     }
+-    const { failure, updateStatusBanner, recordedUpdateAttempt, ...status } =
++    const { failure, updateStatusBanner, recordedUpdateAttempt, updateAvailable, ...schedule } =
+       projectUpdateStatusResponse(response, snapshot);
+     const history = updateAttempt?.history;
+     // A failed history read is not an empty baseline. Until a current identity
+@@ -340,8 +343,12 @@ export function createApplicationUpdateOverlays(
+     // can replace a run report or its current read error.
+     snapshot = {
+       ...snapshot,
+-      ...status,
+-      updateCampaignStatusHydrated: true,
++      ...(eventRevisionAtReceipt === availabilityEventRevision && updateAvailable !== undefined
++        ? { updateAvailable }
++        : {}),
++      ...(scheduleEventRevision <= eventRevisionAtReceipt
++        ? { ...schedule, updateCampaignStatusHydrated: true }
++        : {}),
+     };
+     if (
+       run &&
+@@ -551,7 +558,12 @@ export function createApplicationUpdateOverlays(
+         return;
+       }
+       const previousCampaign = snapshot.updateSchedule?.campaign;
+-      snapshot = { ...snapshot, ...projectUpdateAvailableEvent(snapshot, payload) };
++      const event = projectUpdateAvailableEvent(snapshot, payload);
++      availabilityEventRevision++;
++      if (event.updateSchedule !== undefined) {
++        scheduleEventRevision = availabilityEventRevision;
++      }
++      snapshot = { ...snapshot, ...event };
+       publish(true);
+       if (
+         previousCampaign?.state === "applying" &&
