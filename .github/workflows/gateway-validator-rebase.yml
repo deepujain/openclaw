@@ -1,18 +1,26 @@
 name: Settings update refusal proof
 on:
   push:
-    branches: [proof/pr-200910-ui-170cfaa4a94b-r1]
+    branches: [proof/pr-200910-ui-52b3ef0f106a-r7]
 permissions: {}
 jobs:
   proof:
-    if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.event.created && !github.event.deleted && github.event.repository.fork && !github.event.repository.private
+    if: github.repository == 'deepujain/openclaw' && github.actor == 'deepujain' && github.triggering_actor == 'deepujain' && github.event.created && github.event.before == '0000000000000000000000000000000000000000' && !github.event.deleted && github.event.repository.fork && !github.event.repository.private
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
-        side: [base, candidate]
+        include:
+          - {gate: witness, side: saved}
+          - {gate: catalog, side: candidate}
+          - {gate: qualification, side: base}
+          - {gate: qualification, side: candidate}
+          - {gate: browser, side: base}
+          - {gate: browser, side: candidate}
     env:
+      GATE: ${{ matrix.gate }}
       SIDE: ${{ matrix.side }}
       GIT_NO_LAZY_FETCH: "1"
     steps:
@@ -23,18 +31,23 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$GITHUB_REF" = refs/heads/proof/pr-200910-ui-170cfaa4a94b-r1
+          test "$GITHUB_REF" = refs/heads/proof/pr-200910-ui-52b3ef0f106a-r7
           test "$WORKFLOW_SHA" = "$GITHUB_SHA"
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
           mkdir -m 700 "$RUNNER_TEMP"/{harness,work,result,verified}
           cd "$RUNNER_TEMP/harness"; git init -q --template=
           git -c credential.helper= fetch -q --depth=2 --no-tags https://github.com/deepujain/openclaw.git "$GITHUB_REF"
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P FETCH_HEAD)" = 25803da743ad2755c82a298588c7f8bedc058b46
+          test "$(git show -s --format=%P FETCH_HEAD)" = f9fc99d8300ef24155a0fea203d8ff2f1e00411c
+          test "$(git ls-tree -r --name-only FETCH_HEAD | LC_ALL=C sort | sha256sum | cut -d" " -f1)" = f427dbf74c6619a27926fb753b07870dab6ff7fadc0f38ea9a2d16ce3c0af301
+          test -z "$(git ls-tree -r FETCH_HEAD | grep -vE '^(100644|100755) blob ' || true)"
+          git diff --quiet FETCH_HEAD^ FETCH_HEAD -- LICENSE
           git restore --source=FETCH_HEAD --worktree -- proof
           cd proof
-          test "$(sha256sum pins.json | cut -d" " -f1)" = da6b7eecbb3a3441368a891ebd78b963fb88ff40dff2430514b7a0eae8727202
-          test "$(git hash-object Dockerfile)" = 90456990924cd5604b69d9c05599599f656ade12
+          echo "a6fd0b78267e595251967dba68aad072d5c1b660a42000a72abb76a638e207b4  SHA256SUMS" | sha256sum --check --status
+          sha256sum --strict --check SHA256SUMS
+          test "$(sha256sum pins.json | cut -d" " -f1)" = 749b31501cc241fbd0176decfde83bac1ac8389bdf3e5b84a1f4975bdd5c7fb6
+          test "$(git hash-object Dockerfile)" = 06c8bb160e29c60c9ccc6a0650b08a3be3f9362b
           test "$(git hash-object released.mjs)" = 7fd22c704fd0a5fb0197c371c89d6172981bfacc
           test "$(sha256sum candidate.patch | cut -d" " -f1)" = "$(jq -r .candidatePatch pins.json)"
           test "$(sha256sum tests-only.patch | cut -d" " -f1)" = "$(jq -r .testsPatch pins.json)"
@@ -45,11 +58,13 @@ jobs:
           set -euo pipefail
           marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
           trap 'echo "::$marker::"' EXIT
+          setup_mode=setup; if [[ $SIDE == saved ]]; then setup_mode=setup-saved; fi
           docker run --rm --init --cap-drop ALL --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" --workdir /work \
-            -v "$RUNNER_TEMP/harness/proof:/proof:ro" -v "$RUNNER_TEMP/work:/work" \
-            settings-proof bash /proof/validate.sh setup
-      - name: Exercise the exact tree without network or credentials
+            -v "$RUNNER_TEMP/harness/proof/validate.sh:/proof/validate.sh:ro" -v "$RUNNER_TEMP/harness/proof/pins.json:/proof/pins.json:ro" \
+            -v "$RUNNER_TEMP/work:/work" settings-proof bash /proof/validate.sh "$setup_mode"
+      - name: Check pristine toolchain and prepare exact input
+        id: prepared
         shell: bash
         run: |
           set -euo pipefail
@@ -57,23 +72,162 @@ jobs:
           trap 'echo "::$marker::"' EXIT
           opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
             --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
-            -v "$RUNNER_TEMP/work:/work" -v "$RUNNER_TEMP/result:/result" --env HOME=/work/home
+            -v "$RUNNER_TEMP/work:/work" --env HOME=/work/home
             --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
-          docker run "${opts[@]}" settings-proof bash /proof/validate.sh "$SIDE"
+          phase=preflight; if [[ $SIDE == saved ]]; then phase=preflight-saved; fi
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh "$phase"
+          if [[ $SIDE == saved ]]; then exit 0; fi
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh "prepare-$SIDE"
+      - name: Compare the generated catalog on the isolated candidate
+        if: "!cancelled() && steps.prepared.outcome == 'success' && matrix.gate == 'catalog'"
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/harness/proof"; work="$RUNNER_TEMP/work"
+          catalog=ui/src/i18n/.i18n/catalog-fallbacks.json
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)")
+          docker run "${opts[@]}" --workdir /work -v "$proof:/proof:ro" -v "$work:/work" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh catalog-candidate
+          python3 -IB "$proof/catalog_guard.py" before
+          docker run "${opts[@]}" --read-only --workdir /work/source --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=512m \
+            -v "$work:/work:ro" --mount "type=bind,src=$work/source/$catalog,dst=/work/source/$catalog" \
+            settings-proof /usr/bin/env -i HOME=/tmp PATH=/usr/local/bin:/usr/bin:/bin CI=true LC_ALL=C.UTF-8 TZ=UTC \
+            COREPACK_ENABLE_NETWORK=0 npm_config_offline=true TSX_DISABLE_CACHE=1 \
+            /usr/local/bin/node --import ./scripts/tsx.mjs --input-type=module -e \
+            'import {syncControlUiCatalogFallbackBaseline as sync} from "./scripts/control-ui-i18n-verify.ts"; await sync({write:true,checkOnly:false}); await sync({write:false,checkOnly:true});' >/dev/null 2>&1
+          GITHUB_OUTPUT="$RUNNER_TEMP/catalog-result" python3 -IB "$proof/catalog_guard.py" after
+          case "$(cat "$RUNNER_TEMP/catalog-result")" in
+            drift=true) echo 'CATALOG_DRIFT: true (foreign catalogs refresh after merge)' ;;
+            drift=false) echo 'CATALOG_DRIFT: false' ;;
+            *) exit 1 ;;
+          esac
+      - name: Standalone deadcode scan
+        if: "!cancelled() && steps.prepared.outcome == 'success' && (matrix.gate == 'qualification')"
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
+            --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
+            -v "$RUNNER_TEMP/work:/work" --env HOME=/work/home
+            --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
+          printf 'proof gate=deadcode side=%s run=%s attempt=%s control=%s\n' "$SIDE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA"
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh "deadcode-$SIDE"
+      - name: Discriminating runtime and Settings witnesses
+        if: "!cancelled() && steps.prepared.outcome == 'success' && (matrix.gate == 'qualification' || matrix.gate == 'witness')"
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
+            --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
+            -v "$RUNNER_TEMP/work:/work" --env HOME=/work/home
+            --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh "$SIDE"
+      - name: Candidate check - aggregate
+        if: "!cancelled() && steps.prepared.outcome == 'success' && (matrix.gate == 'qualification' && matrix.side == 'candidate')"
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
+            --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
+            -v "$RUNNER_TEMP/work:/work" --env HOME=/work/home
+            --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh aggregate-candidate
+      - name: Candidate check - overlay
+        if: "!cancelled() && steps.prepared.outcome == 'success' && (matrix.gate == 'qualification' && matrix.side == 'candidate')"
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
+            --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
+            -v "$RUNNER_TEMP/work:/work" --env HOME=/work/home
+            --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh overlay-candidate
+      - name: Candidate check - changed
+        if: "!cancelled() && steps.prepared.outcome == 'success' && (matrix.gate == 'qualification' && matrix.side == 'candidate')"
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
+            --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
+            -v "$RUNNER_TEMP/work:/work" --env HOME=/work/home
+            --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh changed-candidate
+      - name: Candidate check - source-scope
+        if: "!cancelled() && steps.prepared.outcome == 'success' && (matrix.gate == 'qualification' && matrix.side == 'candidate')"
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
+            --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
+            -v "$RUNNER_TEMP/work:/work" --env HOME=/work/home
+            --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh source-scope-candidate
+      - name: Candidate check - i18n
+        if: "!cancelled() && steps.prepared.outcome == 'success' && (matrix.gate == 'qualification' && matrix.side == 'candidate')"
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
+            --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
+            -v "$RUNNER_TEMP/work:/work" --env HOME=/work/home
+            --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh i18n-candidate
+      - name: Candidate check - baseline
+        if: "!cancelled() && steps.prepared.outcome == 'success' && (matrix.gate == 'qualification' && matrix.side == 'candidate')"
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
+            --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
+            -v "$RUNNER_TEMP/work:/work" --env HOME=/work/home
+            --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh baseline-candidate
+      - name: Build and exercise the exact tree
+        if: "!cancelled() && steps.prepared.outcome == 'success' && (matrix.gate == 'browser')"
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker=$(cat /proc/sys/kernel/random/uuid); echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          opts=(--rm --init --network none --cap-drop ALL --security-opt no-new-privileges --shm-size=1g
+            --user "$(id -u):$(id -g)" --workdir /work -v "$RUNNER_TEMP/harness/proof:/proof:ro"
+            -v "$RUNNER_TEMP/work:/work" --env HOME=/work/home
+            --env CI=true --env NO_COLOR=1 --env GIT_NO_LAZY_FETCH=1 --env GIT_TERMINAL_PROMPT=0)
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh "browser-$SIDE"
           tree=$(jq -er ".${SIDE}Tree" "$RUNNER_TEMP/harness/proof/pins.json")
-          docker run "${opts[@]}" --env CHROMIUM_PATH=/usr/bin/chromium --env PROOF_CHROMIUM_NO_SANDBOX=1 settings-proof \
+          docker run "${opts[@]}" -v "$RUNNER_TEMP/result:/result" --env CHROMIUM_PATH=/usr/bin/chromium --env PROOF_CHROMIUM_NO_SANDBOX=1 settings-proof \
             node /proof/built-settings-proof.mjs "$SIDE" /work/source /result "$tree"
+          docker run "${opts[@]}" --tmpfs /result:ro,nosuid,nodev,noexec,size=1m settings-proof bash /proof/validate.sh "built-clean-$SIDE"
       - name: Check the screenshot before upload
+        if: matrix.gate == 'browser'
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/result"
-          image="settings-$SIDE.png"
-          test -f "$image" && test ! -L "$image" && test "$(stat -c %h "$image")" = 1 || exit 1
-          size=$(stat -c %s "$image"); (( size > 0 && size < 32000000 ))
-          test "$(od -An -N8 -tx1 "$image" | tr -d " \n")" = 89504e470d0a1a0a
-          cp -- "$image" "$RUNNER_TEMP/verified/$image"
+          for image in "settings-$SIDE.png" "dialog-$SIDE.png" "cold-managed-$SIDE.png" "standalone-$SIDE.png"; do
+            test -f "$image" && test ! -L "$image" && test "$(stat -c %h "$image")" = 1 || exit 1
+            size=$(stat -c %s "$image"); (( size > 0 && size < 32000000 ))
+            test "$(od -An -N8 -tx1 "$image" | tr -d " \n")" = 89504e470d0a1a0a
+            sha256sum -- "$image"
+            cp -- "$image" "$RUNNER_TEMP/verified/$image"
+          done
       - name: Retain the exact-tree screenshot
+        if: matrix.gate == 'browser'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: settings-${{ matrix.side }}-${{ github.run_id }}-${{ github.run_attempt }}
