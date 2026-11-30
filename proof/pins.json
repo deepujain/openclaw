@@ -1,10 +1,50 @@
 {
-  "base": "d68b6d92c96363714e293604937c3714a3336525",
-  "baseTree": "cdfddd4feb995a68ab9ccd276fc7d7a975bd804b",
-  "candidateTree": "170cfaa4a94bebab72d74433438b8504361eb5a6",
-  "testsTree": "01a9565d86f41cf59b0aded29fbf4fea04b612ed",
-  "candidatePatch": "86e09a240527f25bd74ee6d0fd3e4918a579a8b322912eef095155c9cac77c03",
-  "testsPatch": "74566320eb8bfabe180dbf92c55e63cc0f6f1be9900eeaf9233d79846c7f9e38",
+  "base": "15192157a839d73fd8f825faddd88386d0f32b08",
+  "baseTree": "0edbc665aef3d5cb518777a731357ef7d148a46f",
+  "candidateTree": "34cbf9865fc51c8552f90ce6ad3ff0065981e515",
+  "testsTree": "30c87aef69a19b1f5c9322dc16a2fe0bcf35267d",
+  "candidatePatch": "a7b1ce2acb0d5f5c40115cd2d85c7d2a3f7b58202a472a6aaa27d65affeb1f93",
+  "testsPatch": "8a1e76a1157afd2171f8b9c85a0a0e197a7639e9e2a40450b117c9910db9977d",
   "release": "06afb10d3272cc9deaf38ca6a3b7b839d5935638",
-  "validatorBlob": "7fd22c704fd0a5fb0197c371c89d6172981bfacc"
+  "validatorBlob": "7fd22c704fd0a5fb0197c371c89d6172981bfacc",
+  "testBlobs": {
+    "ui/src/app/update-confirmation-admission.runtime.test.ts": "9478ba0894e52627f9693fbe4f46f4814bba6f83",
+    "ui/src/pages/config/updates-actions.test.tsx": "6482347d46fdaec22f72a51682ae0880d3e74a92",
+    "ui/src/app/update-confirmation.test-support.ts": "ddcf46b10dc53a165d0cced15eb46e4edeb707b3",
+    "ui/src/app/update-run.test-support.ts": "97d78f7628c9d25b05acf0866565633771ad9ccf"
+  },
+  "raceSites": {
+    "162": "starting",
+    "163": "id",
+    "164": "id",
+    "165": "id",
+    "166": "id",
+    "167": "id",
+    "168": "id",
+    "183": "closeAck",
+    "184": "closeAck",
+    "185": "closeAck",
+    "186": "closeAck",
+    "187": "closeAck",
+    "188": "closeAck"
+  },
+  "settingsSites": {
+    "retry": 126,
+    "refusal": 148,
+    "ownerSwitch": 104
+  },
+  "cachedGuidance": {
+    "title": "reopens cached host guidance from Custodian without installing again or adopting shared history",
+    "ackLine": 459
+  },
+  "catalogBlob": "62513b386a394e84be996a41dc5dbf9affd8a600",
+  "catalogGeneratorBlob": "6da32b5340190b34d07016eb8fb7982adf7b35f8",
+  "repairedPaths": [
+    "ui/src/app/overlays-update-race.test.ts",
+    "ui/src/app/overlays-updates.ts",
+    "ui/src/app/update-confirmation-admission.runtime.test.ts",
+    "ui/src/app/update-confirmation.runtime.tsx",
+    "ui/src/app/update-run-reconciliation.ts"
+  ],
+  "startedRunTitle": "keeps the running report and exposes read recovery for a started run"
 }
