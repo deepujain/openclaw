@@ -1,0 +1,43 @@
+name: Compose browser proof 220176 (5811ea8e6cdd)
+
+on:
+  push:
+    branches: [proof/220176-5811ea8e6cdd-8b3c]
+
+permissions: {}
+
+jobs:
+  browser:
+    if: github.repository == 'deepujain/openclaw' && github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Verify the proof commit and its two parents without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q candidate
+          git -C candidate fetch --no-tags --depth=3 https://github.com/deepujain/openclaw.git "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse FETCH_HEAD^)" = 5811ea8e6cdd6fcf58956dd512da72199da66567
+          test "$(git -C candidate rev-parse FETCH_HEAD^^)" = 614c891eefed57bccd1d57c800ecfe1bcff030c2
+          git -C candidate archive FETCH_HEAD .github/compose-proof | tar -x
+          git -C candidate checkout --detach FETCH_HEAD^
+          test "$(git -C candidate write-tree)" = 1fccc57e283705460453010b2cfcdeca03e6d1a2
+          echo 'a132c475d4467e8d07d4b4778b8dcf10b186fa3621c96a3237b28e90644dac32  candidate/pnpm-lock.yaml' | sha256sum -c -
+          sha256sum .github/compose-proof/*
+
+      - name: Prepare Node, Playwright and the stable release
+        run: docker build --build-arg "WORKER_UID=$(id -u)" -t compose-runtime - < .github/compose-proof/Dockerfile
+
+      - name: Build and exercise the production UI and Gateway
+        shell: bash
+        run: bash .github/compose-proof/run.sh
+
+      - name: Save only the destination controls and redacted observations
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: compose-220176-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
