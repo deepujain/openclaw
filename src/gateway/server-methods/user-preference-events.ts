@@ -1,3 +1,4 @@
+import { USER_PREFS_ENTRY_LIMIT } from "../../../packages/gateway-protocol/src/schema/user-profile-constants.js";
 import { readResidentUserProfileId } from "../../state/user-profile-list.js";
 import type { GatewayRequestContext } from "./types.js";
 
@@ -21,10 +22,13 @@ export function publishUserPreferencesChanged(
         readResidentUserProfileId(connectedProfileId) === canonicalProfileId),
     );
   });
-  if (connIds?.size) {
+  if (!connIds?.size) {
+    return;
+  }
+  for (let offset = 0; offset < keys.length; offset += USER_PREFS_ENTRY_LIMIT) {
     context.broadcastToConnIds(
       "users.prefs.changed",
-      { profileId: canonicalProfileId, keys },
+      { profileId: canonicalProfileId, keys: keys.slice(offset, offset + USER_PREFS_ENTRY_LIMIT) },
       connIds,
     );
   }
